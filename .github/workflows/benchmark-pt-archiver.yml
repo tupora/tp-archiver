@@ -56,11 +56,22 @@ jobs:
       - name: Start the tools container
         run: |
           mkdir -p "$TP_BENCH_DATA" "$TP_BENCH_OUT" bin
-          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/tp-archiver ./cmd/tp-archiver
+          export CGO_ENABLED=0
+          go build -trimpath -ldflags "-s -w" -o bin/tp-archiver ./cmd/tp-archiver
+          git fetch --depth 1 origin 9900d173e6e433bd966c5bd6374689df83af1c9e
+          git worktree add ../old FETCH_HEAD
+          (cd ../old && go build -trimpath -ldflags "-s -w" -o "$GITHUB_WORKSPACE/bin/tp-archiver-old" ./cmd/tp-archiver)
           docker run -d --name tools --init --network host --user "$(id -u):$(id -g)" \
             -v "$TP_BENCH_DATA:$TP_BENCH_DATA" -v "$PWD/bin/tp-archiver:/usr/local/bin/tp-archiver:ro" \
+            -v "$PWD/bin/tp-archiver-old:/usr/local/bin/tp-archiver-old:ro" \
             --entrypoint sleep percona/percona-toolkit:3.7.2 infinity
           docker exec tools sh -c 'command -v pt-archiver tp-archiver timeout'
+      - name: Test on MySQL
+        run: |
+          until docker exec mysql mysqladmin ping -h 127.0.0.1 --silent; do sleep 2; done
+          go test -race ./internal/source/mysql -run 'Integration|Split|WideRows' -v
+        env:
+          TP_TEST_MYSQL_DSN: root@tcp(127.0.0.1:3306)/test
       - name: Run benchmark
         run: go test ./internal/source/mysql -run TestComparePtArchiver -v -timeout 170m
         env:

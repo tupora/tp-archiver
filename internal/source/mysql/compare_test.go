@@ -47,6 +47,7 @@ type compareStrategy struct {
 	// Jobs splits tp-archiver's work like pt-archiver's: that many commands run
 	// at once, each with its own date range. Zero means one.
 	Jobs int
+	Old  bool // run the version from before the memory work
 }
 
 // The manual says that --bulk-delete implies --commit-each. Without the
@@ -194,7 +195,7 @@ func watchMemory() func() float64 {
 			for _, dir := range dirs {
 				// A process may end at any time, so errors are not a problem.
 				if status, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
-					if name, mb := peakMemory(string(status)); name == "tp-archiver" || name == "pt-archiver" {
+					if name, mb := peakMemory(string(status)); strings.HasPrefix(name, "tp-archiver") || name == "pt-archiver" {
 						peaks[dir] = mb
 					}
 				}
@@ -251,8 +252,12 @@ func (c *comparison) describe() {
 func (c *comparison) commands(kind string, sc benchScenario, st compareStrategy, dir string) [][]string {
 	var all [][]string
 	if st.PT == nil {
+		tool := "tp-archiver"
+		if st.Old {
+			tool = "tp-archiver-old"
+		}
 		for i := range max(1, st.Jobs) {
-			all = append(all, []string{"tp-archiver", "run", "-config", configPath(dir, i)})
+			all = append(all, []string{tool, "run", "-config", configPath(dir, i)})
 		}
 		return all
 	}
