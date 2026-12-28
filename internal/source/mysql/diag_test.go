@@ -19,6 +19,7 @@ func init() {
 			"pt-archiver, bulk delete, date index, 4 processes",
 			"tp-archiver, default options (Parquet)",
 			"tp-archiver, Parquet, date index, 4 workers, 4 readers",
+			"tp-archiver, JSON lines, 4 workers",
 			"tp-archiver, JSON lines, date index, 4 workers, 4 readers",
 		},
 	}
