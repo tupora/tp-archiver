@@ -69,7 +69,13 @@ jobs:
       - name: Test on MySQL
         run: |
           until docker exec mysql mysqladmin ping -h 127.0.0.1 --silent; do sleep 2; done
-          go test -race ./internal/source/mysql -run 'Integration|Split|WideRows' -v
+          go test -race ./internal/source/mysql -run 'Integration|Split|WideRows|CutChunks' -v
+          echo "Control: without the handling of cut chunks, this has to fail"
+          sed -i 's/ || tooBig$//; s/^\ttooBig := .*/\t_ = size/' internal/source/mysql/mysql.go
+          git diff --stat
+          go vet ./internal/source/mysql
+          if go test ./internal/source/mysql -run CutChunks -v | cut -c1-200; [ "${PIPESTATUS[0]}" = 0 ]; then echo "The control passed"; exit 1; fi
+          git checkout internal/source/mysql/mysql.go
         env:
           TP_TEST_MYSQL_DSN: root@tcp(127.0.0.1:3306)/test
       - name: Run benchmark
