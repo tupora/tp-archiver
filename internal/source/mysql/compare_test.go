@@ -155,9 +155,13 @@ func TestComparePtArchiver(t *testing.T) {
 				if !sc.Purge {
 					continue
 				}
-				// Start each repetition with a different strategy, so that drift
-				// on the machine does not favour one of them.
+				// Start each repetition with a different strategy, and go through
+				// them backwards every other time, so that neither drift on the
+				// machine nor the setup before it favours one of them.
 				strategies := selectStrategies(kind, only)
+				if rep%2 == 0 {
+					slices.Reverse(strategies)
+				}
 				for i := range strategies {
 					c.run(kind, sc, strategies[(i+rep-1)%len(strategies)], rep)
 				}

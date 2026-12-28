@@ -103,7 +103,7 @@ func Parse(data []byte) (*Config, error) {
 			j.ChunkSize = 1000
 		}
 		if j.MaxChunkMB == 0 {
-			j.MaxChunkMB = 32
+			j.MaxChunkMB = 16
 		}
 		if j.Workers == 0 {
 			j.Workers = 1

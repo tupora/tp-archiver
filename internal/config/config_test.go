@@ -27,7 +27,7 @@ func TestParseAppliesDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := cfg.Jobs[0]
-	if j.Mode != "archive" || j.Format != "parquet" || j.ChunkSize != 1000 || j.MaxChunkMB != 32 || j.Workers != 1 || j.Readers != 1 ||
+	if j.Mode != "archive" || j.Format != "parquet" || j.ChunkSize != 1000 || j.MaxChunkMB != 16 || j.Workers != 1 || j.Readers != 1 ||
 		time.Duration(j.Sleep) != 250*time.Millisecond {
 		t.Fatalf("unexpected job: %+v", j)
 	}

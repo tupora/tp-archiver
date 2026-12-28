@@ -82,6 +82,12 @@ So for spread-out rows, use `order_by` only when a very small share matches. The
 read times. In whole purges, `order_by` took 12.1 s against 18.6 s for the oldest 10%, and
 20.6 s against 10.0 s for 1% spread out.
 
+**`readers` helps most with `order_by` on spread-out rows.** With 4 workers and 1 GB of
+memory for MySQL, going from one reader to four cut a purge of 1% of that table from 7.8 s
+to 4.3 s. Without `order_by` it went from 9.1 s to 7.6 s. For the oldest 10%, more
+readers made no clear difference. With only 128 MB, leaving `order_by` out was still much
+faster for spread-out rows.
+
 Other conditions in `where` are checked row by row. With `order_by`, old rows that fail
 them are read again on every run.
 
