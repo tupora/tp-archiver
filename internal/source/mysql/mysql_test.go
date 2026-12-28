@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/tupora/tp-archiver/internal/core"
@@ -165,6 +166,112 @@ func TestWideRows(t *testing.T) {
 	// The first chunk ends with the row that reaches 1 MB, the others before it.
 	if total != 100 || sizes[0] != 11 || slices.Max(sizes[1:]) >= 11 {
 		t.Fatalf("read %d rows in chunks of %v", total, sizes)
+	}
+}
+
+// keyRecorder is an encoder that remembers which rows it was given, and how
+// many chunks were at least limit bytes long.
+type keyRecorder struct {
+	format.JSONL
+	limit int
+	mu    sync.Mutex
+	keys  []int64
+	cut   int
+}
+
+func (e *keyRecorder) Encode(c *core.Chunk) ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	size := 0
+	for i, row := range c.Rows {
+		e.keys = append(e.keys, c.Keys[i].(int64))
+		size += len(row[1].(string))
+	}
+	if size >= e.limit {
+		e.cut++
+	}
+	return e.JSONL.Encode(c)
+}
+
+// TestCutChunksSkipNothing checks on MySQL that the rows after a chunk that was
+// cut short are read too: in the same window, in the same part, and by a copy,
+// which would never come back for them. See TestArchiveIntegration.
+func TestCutChunksSkipNothing(t *testing.T) {
+	dsn := os.Getenv("TP_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("TP_TEST_MYSQL_DSN is not set")
+	}
+	for _, tc := range []struct {
+		name    string
+		mode    core.Mode
+		orderBy string
+		readers int
+	}{
+		{"copy", core.ModeCopy, "", 1},
+		{"archive", core.ModeArchive, "", 1},
+		{"archive, 3 readers", core.ModeArchive, "", 3},
+		{"archive, order by, 3 readers", core.ModeArchive, "day", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := connect(ctx, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := db.ExecContext(ctx, q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The small rows make the reader ask for many again, so that it is
+			// cut short at the large ones every time.
+			insert := func(from, to int) {
+				for n := from; n <= to; n++ {
+					size := 10
+					if n%20 >= 10 {
+						size = 200_000
+					}
+					exec("INSERT INTO tp_test_cut VALUES (?, REPEAT('x', ?), '2024-01-01' + INTERVAL ? DAY)", n, size, n/7)
+				}
+			}
+			exec("DROP TABLE IF EXISTS tp_test_cut")
+			exec("CREATE TABLE tp_test_cut (id INT PRIMARY KEY, body MEDIUMTEXT, day DATE NOT NULL, KEY (day))")
+			defer exec("DROP TABLE tp_test_cut")
+			insert(1, 200)
+
+			cfg := Config{DSN: dsn, Table: "tp_test_cut", Key: "id", OrderBy: tc.orderBy, ScanWindow: 70,
+				MaxChunkBytes: 500_000, Deletes: tc.mode != core.ModeCopy}
+			sink, err := local.New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := &keyRecorder{limit: cfg.MaxChunkBytes}
+			run := func(last int) {
+				t.Helper()
+				s, err := Open(ctx, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				r := &core.Runner{Source: s, Sink: sink, Encoder: rec,
+					Options: core.Options{Job: "cut", Mode: tc.mode, ChunkSize: 20, Workers: 1, Readers: tc.readers}}
+				if _, err := r.Run(ctx); err != nil {
+					t.Fatal(err)
+				}
+				keys := slices.Sorted(slices.Values(rec.keys))
+				if len(keys) != last || keys[0] != 1 || keys[last-1] != int64(last) || len(slices.Compact(keys)) != last {
+					t.Fatalf("expected the rows 1 to %d once each, got %v", last, keys)
+				}
+			}
+			run(200)
+			if rec.cut < 5 {
+				t.Fatalf("only %d chunks were cut short", rec.cut)
+			}
+			insert(201, 240)
+			run(240)
+		})
 	}
 }
 

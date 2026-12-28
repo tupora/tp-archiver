@@ -100,6 +100,9 @@ would delete faster.
 The key walk's purge times vary too much between runs to say whether `scan_window` helps
 or hurts there.
 
+These purges read whole rows. Since then, purges with `order_by` read only the index, which
+made most of them [faster](pt-archiver-comparison.md#reading-less-and-using-less-memory).
+
 ## Limits
 
 - One machine, one table shape and one run of the benchmark. The break-even point moves

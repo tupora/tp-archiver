@@ -5,6 +5,19 @@ on the same MySQL table?
 
 ## Conclusions
 
+**tp-archiver has changed since most of these runs.** It can now use several `readers`, its
+purges with `order_by` read only the index, and Parquet takes less memory. With 1 GB of
+memory for MySQL and four at once ([results](#reading-less-and-using-less-memory)):
+
+- **Purges were faster than four pt-archiver processes** in both runs that compared them,
+  by 7 to 34% comparing the medians of the fastest setup. For the spread-out rows, that is
+  where tp-archiver was half as fast before.
+- **Archives of old rows were faster too,** by 19 to 23%. For archives of spread-out rows
+  the two runs disagree: 7% faster in one, 20% slower in the other.
+- **tp-archiver used 30 to 70 MB,** and the four pt-archiver processes 131 MB together.
+
+The rest of this section is about the earlier version.
+
 The first comparison gave MySQL 128 MB of memory for a 1.4 GB table. It was then repeated
 with 1 and 2 GB, on other CI machines, and some of the answers differ.
 
@@ -290,6 +303,78 @@ All 192 runs finished, and none lost, duplicated or wrongly deleted a row.
 - **The 2 GB machine was much noisier.** The same setup took 4.2 s in one run and 10.5 s in
   another. Differences between the two columns say nothing about memory.
 
+## Reading less and using less memory
+
+Three changes were compared with the version before them, which already had `readers`. Both
+versions ran on the same machine in the same benchmark:
+
+- Purges with `order_by` read only the key and the date, not whole rows.
+- Rows are dropped as soon as they are encoded, and the stored file is checked without
+  loading it.
+- Parquet is compressed in small pages by a shared encoder.
+
+### Purge times
+
+Medians of eight runs, going through the setups in both directions. All setups have one
+reader. Compare only within a column pair, because each memory size had its own machine.
+
+| Job and setup | 1 GB, before | 1 GB, after | 128 MB, before | 128 MB, after |
+|---|---|---|---|---|
+| **Purge, oldest 10%** | | | | |
+| date index | 9.6 s (9.4 to 9.7) | 8.8 s (8.8 to 9.0) | 8.1 s (7.8 to 10.5) | 8.0 s (7.6 to 8.4) |
+| date index, 4 workers | 5.9 s (5.8 to 6.1) | 4.9 s (4.8 to 5.3) | 7.6 s (7.4 to 9.2) | 7.5 s (6.6 to 8.7) |
+| default options | 13.9 s (13.8 to 14.4) | 13.6 s (13.0 to 14.3) | 12.0 s (10.6 to 16.6) | 11.1 s (8.4 to 14.6) |
+| **Purge, 1% spread out** | | | | |
+| date index | 7.5 s (7.3 to 7.8) | 8.5 s (8.4 to 8.7) | 23.3 s (21.3 to 23.7) | 13.3 s (12.9 to 17.4) |
+| date index, 4 workers | 7.5 s (7.2 to 8.1) | 3.1 s (3.0 to 3.2) | 17.4 s (16.5 to 18.2) | 13.6 s (13.4 to 14.0) |
+| default options | 6.1 s (5.9 to 6.5) | 5.9 s (5.7 to 6.1) | 8.3 s (7.9 to 9.0) | 8.0 s (7.5 to 8.4) |
+
+- **Workers now help with spread-out rows,** because the deletes load the rows, and they run
+  in parallel. Before, the reader loaded them one after the other.
+- **One setup got slower.** With 1 GB, one worker on the date index took 13% longer for
+  spread-out rows. The reader used to load the rows ahead of the delete, and no longer does.
+  Use several workers there, or leave `order_by` out.
+- **Without `order_by`, purges still read whole rows.** Reading only the key was tried and
+  was far slower for spread-out rows: 17 s instead of 6 s with 1 GB, and 71 s instead of 8 s
+  with 128 MB. MySQL's plans show that it can then prefer the date index and sort the keys,
+  so the table is no longer read in order before the deletes.
+
+### Against four pt-archiver processes, with 1 GB
+
+Two benchmarks, three runs each. The first had the same purges and JSON lines archives, but
+not yet the change to Parquet. tp-archiver used the date index and four workers.
+
+| Job | Setup | First | Second | Memory |
+|---|---|---|---|---|
+| Purge, oldest 10% | pt-archiver, 4 processes | 4.3 s (4.2 to 4.8) | 4.2 s (4.2 to 4.2) | 131 MB |
+| | tp-archiver | 3.1 s (3.0 to 3.4) | 3.0 s (3.0 to 3.2) | 30 MB |
+| | tp-archiver, 4 readers | 2.8 s (2.8 to 3.6) | 2.9 s (2.8 to 3.0) | 31 MB |
+| Purge, 1% spread out | pt-archiver, 4 processes | 3.0 s (2.9 to 3.2) | 1.8 s (1.7 to 1.9) | 131 MB |
+| | tp-archiver | 3.0 s (3.0 to 3.0) | 1.4 s (1.4 to 1.7) | 29 MB |
+| | tp-archiver, 4 readers | 2.8 s (2.5 to 2.9) | 1.5 s (1.5 to 1.6) | 30 MB |
+| Archive, oldest 10% | pt-archiver, 4 processes | 5.2 s (5.2 to 5.3) | 5.3 s (5.1 to 5.5) | 131 MB |
+| | tp-archiver, JSON lines, 4 readers | 4.2 s (4.2 to 4.6) | 4.1 s (3.9 to 4.1) | 39 MB |
+| | tp-archiver, Parquet, 4 readers | | 4.1 s (4.0 to 4.2) | 68 MB |
+| Archive, 1% spread out | pt-archiver, 4 processes | 3.0 s (3.0 to 3.1) | 1.9 s (1.9 to 1.9) | 131 MB |
+| | tp-archiver, JSON lines, 4 readers | 3.5 s (3.5 to 3.8) | 1.7 s (1.7 to 1.7) | 34 MB |
+| | tp-archiver, Parquet, 4 readers | | 1.8 s (1.8 to 1.9) | 61 MB |
+
+Memory is the highest resident memory of the tool in the second benchmark, added up over its
+processes. Memory that processes share is counted more than once.
+
+### Memory
+
+| Archive, oldest 10%, 1 GB | Before | After |
+|---|---|---|
+| Parquet, default options | 218 MB | 52 MB |
+| Parquet, date index, 4 workers, 4 readers | 219 MB | 68 MB |
+| JSON lines, date index, 4 workers, 4 readers | 42 MB | 39 MB |
+
+Purges used about 30 MB before and after. The Parquet files have the same size as before for
+this table. With 20 kB of text in each row they were 1.4% larger in a separate test.
+
+All 592 runs behind this section finished, and none lost, duplicated or wrongly deleted a row.
+
 ## Why the date index was slower for spread-out rows
 
 A second experiment repeated the 1% purge through the date index, changing one thing at a
@@ -355,8 +440,9 @@ shuffled order.
   separate key ranges, which may be faster. Those rows do not compare the best of each.
   The same goes for splitting tp-archiver's key walk.
 - In the [split-job runs](#splitting-tp-archiver-by-date-range), the setups ran in the same
-  order in all three repetitions, because the benchmark rotates its full list and only then
-  leaves out what was not selected. An effect of that order would not average out.
+  order in all three repetitions, so an effect of that order would not average out. The
+  benchmark has been fixed since: it now starts each repetition with another setup and goes
+  through them backwards every other time.
 - Only one chunk size was tried. Larger chunks may favour either tool.
 - Crashes, replication lag, uploads to S3 and archiving into another table were not tested.
 - This project is ours, not Percona's. To repeat the measurements, start the **Benchmark

@@ -24,7 +24,8 @@ jobs:
       region: ap-southeast-1
       # endpoint: minio.example.com # for S3-compatible stores
     format: parquet # parquet (default), jsonl or jsonl.gz
-    chunk_size: 1000
+    chunk_size: 1000 # rows
+    max_chunk_mb: 16 # ends a chunk early when its rows are wide, to save memory
     workers: 4 # chunks uploaded, verified and deleted at once
     readers: 1 # parts of the table read at once; not for copy mode
     sleep: 100ms

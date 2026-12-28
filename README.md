@@ -64,7 +64,7 @@ help:
 |---|---|---|
 | `source.order_by` | Walks an index on the filter column, so only rows in the matching range are read. Rows are still deleted by key. | The filter column is indexed, never NULL, and **grows with the key**, like `created_at` in an append-only table. |
 | `source.scan_window` | Limits how many keys one query may scan (default 50000). This is what happens without `order_by`. | The matching rows are spread over the table, or there is no such index. |
-| `workers` | Uploads, verifies and deletes several chunks at once. | Storage or deleting is the slow part. It does not speed up reading. |
+| `workers` | Uploads, verifies and deletes several chunks at once. | Storage or deleting is the slow part, and for every purge with `order_by`. It does not speed up reading. |
 | `readers` | Reads several parts of the table at once (default 1), with or without `order_by`. | Reading is the slow part and the server has CPU, disk and memory to spare. |
 
 **`order_by` can also make a job much slower.** When the matching rows are spread over the
@@ -78,15 +78,22 @@ eligible rows in a 5-million-row table larger than MySQL's memory took:
 | 1%, spread out | **3.8 s** | 7.3 s |
 | 10%, spread out | **3.8 s** | 71.9 s |
 
-So for spread-out rows, use `order_by` only when a very small share matches. These are
-read times. In whole purges, `order_by` took 12.1 s against 18.6 s for the oldest 10%, and
-20.6 s against 10.0 s for 1% spread out.
+So for spread-out rows, use `order_by` only when a very small share matches. At 1% it was
+also the faster way once MySQL had 1 GB of memory and the job had four workers.
 
-**`readers` helps most with `order_by` on spread-out rows.** With 4 workers and 1 GB of
-memory for MySQL, going from one reader to four cut a purge of 1% of that table from 7.8 s
-to 4.3 s. Without `order_by` it went from 9.1 s to 7.6 s. For the oldest 10%, more
-readers made no clear difference. With only 128 MB, leaving `order_by` out was still much
-faster for spread-out rows.
+**Purges with `order_by` need `workers`, not `readers`.** They read only the index, and the
+deletes load the rows. Purging that table took:
+
+| Matching rows | MySQL memory | Default key walk, 1 worker | `order_by`, 1 worker | `order_by`, 4 workers |
+|---|---|---|---|---|
+| Oldest 10% | 1 GB | 13.6 s | 8.8 s | **4.9 s** |
+| 1%, spread out | 1 GB | 5.9 s | 8.5 s | **3.1 s** |
+| Oldest 10% | 128 MB | 11.1 s | 8.0 s | **7.5 s** |
+| 1%, spread out | 128 MB | **8.0 s** | 13.3 s | 13.6 s |
+
+**Archives of spread-out rows with `order_by` need both.** With 4 workers and 1 GB, going
+from one reader to four cut an archive of 1% from 7.5 s to 4.7 s. For the oldest 10%, more
+readers made no clear difference.
 
 Other conditions in `where` are checked row by row. With `order_by`, old rows that fail
 them are read again on every run.
@@ -110,6 +117,26 @@ Limits that keep these safe:
   falls behind.
 - MySQL before 8.0 and MariaDB before 10.3 can reuse an auto-increment value after a
   restart if the highest row was deleted. On those servers the highest row is kept.
+
+## Memory use
+
+A job holds at most one chunk for each reader and each worker, plus what it takes to
+encode them. A worker lets go of the rows as soon as they are encoded.
+
+- `chunk_size` limits a chunk to a number of rows (default 1000).
+- `max_chunk_mb` ends a chunk early when its rows take about that much memory (default
+  16). Only tables with wide rows reach it, and their archive files hold fewer rows. A
+  single row that is larger is still read whole.
+
+With rows of about 250 bytes, jobs peaked at 30 to 40 MB for purges and JSON lines and at
+45 to 70 MB for Parquet, with up to four workers and readers. In a test with chunks that
+reach `max_chunk_mb`, Parquet, four workers and a `GOMEMLIMIT` of 460 MB, the peak was about
+250 MB. With 32 MB chunks it was about 420 MB.
+
+In a container with a memory limit, the garbage collector works harder when memory use
+gets close to 90% of it. Set `GOMEMLIMIT` to choose another value. This is not a
+guarantee: a job that needs more than the limit is still killed, and continues safely on
+its next run.
 
 ## Modes
 
