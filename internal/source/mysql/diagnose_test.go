@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,23 +33,29 @@ type variant struct {
 	// NoView reads without a consistent snapshot, so that reading never holds
 	// back the server's removal of deleted rows.
 	NoView bool
-	// BigPool gives the server 1 GB of memory instead of 128 MB.
-	BigPool bool
+	// Real runs the tp-archiver command instead of its code inside this test.
+	Real bool
+	// PoolMB is the size of the buffer pool. The server accepts multiples of 128.
+	PoolMB int
 }
 
-var variants = []variant{
-	{Name: "pt-archiver, bulk delete", PT: true},
-	{Name: "overlap, delete by key (tp-archiver today)"},
-	{Name: "serial, delete by key", Serial: true},
-	{Name: "overlap, delete by range", Range: true},
-	{Name: "serial, delete by range (like pt-archiver)", Serial: true, Range: true},
-	{Name: "overlap, delete by key, reader without snapshot", NoView: true},
-	{Name: "overlap, delete by key, 1 GB buffer pool", BigPool: true},
-	{Name: "serial, delete by key, 1 GB buffer pool", Serial: true, BigPool: true},
-}
+// The first experiment, which tried the other settings, is in the history of
+// this file.
+var variants = func() []variant {
+	var all []variant
+	for mb := 128; mb <= 1024; mb += 128 {
+		all = append(all,
+			variant{Name: "overlap", PoolMB: mb},
+			variant{Name: "serial", PoolMB: mb, Serial: true},
+			variant{Name: "command", PoolMB: mb, Real: true})
+	}
+	return all
+}()
 
 type diagnosis struct {
 	Variant    string  `json:"variant"`
+	PoolMB     int     `json:"pool_mb"`
+	PoolPages  int64   `json:"pool_pages"` // as the server reports it
 	Rep        int     `json:"rep"`
 	Seconds    float64 `json:"seconds"`
 	MBRead     float64 `json:"mb_read"`
@@ -126,8 +134,9 @@ func TestDiagnose(t *testing.T) {
 
 	var results []diagnosis
 	for rep := 1; rep <= reps; rep++ {
-		for i := range variants {
-			results = append(results, c.diagnose(variants[(i+rep-1)%len(variants)], rep))
+		// A different order each time, the same in every execution.
+		for _, i := range rand.New(rand.NewPCG(uint64(rep), 0)).Perm(len(variants)) {
+			results = append(results, c.diagnose(variants[i], rep))
 			c.writeDiagnosis(results)
 		}
 	}
@@ -178,23 +187,34 @@ func (c *comparison) diagnose(v variant, rep int) diagnosis {
 	var expected int64
 	c.scan("SELECT COUNT(*) FROM tp_bench_saved", &expected)
 	c.restart()
-	if v.BigPool {
-		c.exec("SET GLOBAL innodb_buffer_pool_size = 1073741824")
-		var status string
-		for i := 0; !strings.Contains(status, "Completed"); i++ {
-			if i == 60 {
-				c.Fatalf("buffer pool was not resized: %s", status)
-			}
-			time.Sleep(time.Second)
-			c.scan("SHOW GLOBAL STATUS WHERE Variable_name = 'Innodb_buffer_pool_resize_status'", new(string), &status)
+	// Status is in pages of 16 KB and shows when resizing has really finished.
+	c.exec(fmt.Sprintf("SET GLOBAL innodb_buffer_pool_size = %d", v.PoolMB<<20))
+	var pages int64
+	for i := 0; math.Abs(float64(pages)/float64(v.PoolMB*64)-1) > 0.02; i++ {
+		if i == 60 {
+			c.Fatalf("buffer pool has %d pages, want %d MB", pages, v.PoolMB)
 		}
+		time.Sleep(time.Second)
+		pages = c.status("Innodb_buffer_pool_pages_total")
 	}
 
 	ctx := context.Background()
-	res := diagnosis{Variant: v.Name, Rep: rep, IO: map[string]int64{}}
+	res := diagnosis{Variant: v.Name, PoolMB: v.PoolMB, PoolPages: pages, Rep: rep, IO: map[string]int64{}}
 	names := map[string]string{}
+	st := compareStrategy{ByDate: true, Workers: 1}
+	if v.PT {
+		st.PT = ptBulk
+	}
+	dir, err := os.MkdirTemp(c.data, "run-")
+	if err != nil {
+		c.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(c.config("purge", sc, st, where, dir)), 0o644); err != nil {
+		c.Fatal(err)
+	}
 	var src *diagSource
-	if !v.PT {
+	if !v.PT && !v.Real {
 		cfg := Config{DSN: c.dsn, Table: benchTable, Key: "id", Where: where, OrderBy: sc.Column, Deletes: true}
 		del, err := Open(ctx, cfg)
 		if err != nil {
@@ -223,10 +243,9 @@ func (c *comparison) diagnose(v variant, rep int) diagnosis {
 	ioBefore := c.threadIO()
 	bytes, ahead := c.status("Innodb_data_read"), c.status("Innodb_buffer_pool_read_ahead")
 	start := time.Now()
-	if v.PT {
-		st := compareStrategy{PT: ptBulk, ByDate: true, Workers: 1}
-		if out, err := c.tools(c.commands("purge", sc, st, "")); err != nil {
-			c.Fatalf("pt-archiver: %v\n%s", err, tail(out))
+	if v.PT || v.Real {
+		if out, err := c.tools(c.commands("purge", sc, st, dir)); err != nil {
+			c.Fatalf("%s: %v\n%s", v.Name, err, tail(out))
 		}
 	} else {
 		r := core.Runner{Source: src, Options: core.Options{
@@ -280,11 +299,11 @@ func (c *comparison) writeDiagnosis(results []diagnosis) {
 		return
 	}
 	var md strings.Builder
-	fmt.Fprintf(&md, "%s\n\nMedian run by data read.\n\n| Variant | Seconds | MB read (all runs) | MB read after the end | Read-ahead pages | History, highest | History at end | Data file operations |\n|---|---|---|---|---|---|---|---|\n", c.info)
+	fmt.Fprintf(&md, "%s\n\nThe buffer pool size above does not apply. Seconds and MB read list every run in the same order; the other columns are from the median run by data read.\n\n| Pool | Variant | Seconds | MB read | MB read after the end | Data file operations |\n|---|---|---|---|---|---|\n", c.info)
 	for _, v := range variants {
 		var runs []diagnosis
 		for _, r := range results {
-			if r.Variant == v.Name {
+			if r.Variant == v.Name && r.PoolMB == v.PoolMB {
 				runs = append(runs, r)
 			}
 		}
@@ -292,16 +311,17 @@ func (c *comparison) writeDiagnosis(results []diagnosis) {
 			continue
 		}
 		slices.SortFunc(runs, func(x, y diagnosis) int { return cmp.Compare(x.MBRead, y.MBRead) })
-		var all, io []string
+		var secs, all, io []string
 		for _, r := range runs {
+			secs = append(secs, fmt.Sprintf("%.1f", r.Seconds))
 			all = append(all, fmt.Sprintf("%.0f", r.MBRead))
 		}
 		mid := runs[len(runs)/2]
 		for _, name := range slices.Sorted(maps.Keys(mid.IO)) {
 			io = append(io, fmt.Sprintf("%s %d", name, mid.IO[name]))
 		}
-		fmt.Fprintf(&md, "| %s | %.1f | %s | %.0f | %d | %d | %d | %s |\n", v.Name, mid.Seconds, strings.Join(all, ", "),
-			mid.MBAfter, mid.ReadAhead, mid.MaxHistory, mid.EndHistory, strings.Join(io, "; "))
+		fmt.Fprintf(&md, "| %d MB | %s | %s | %s | %.0f | %s |\n", v.PoolMB, v.Name, strings.Join(secs, ", "),
+			strings.Join(all, ", "), mid.MBAfter, strings.Join(io, "; "))
 	}
 	raw, err := json.MarshalIndent(results, "", "  ")
 	if err != nil {
