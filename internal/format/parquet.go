@@ -57,7 +57,9 @@ func (Parquet) Encode(c *core.Chunk) ([]byte, error) {
 
 	var out bytes.Buffer
 	w, err := pqarrow.NewFileWriter(schema, &out,
-		parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd)),
+		// The batch is how many values are written before a page may end. The
+		// default of 1024 makes one huge page out of a chunk with wide rows.
+		parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd), parquet.WithBatchSize(64)),
 		pqarrow.DefaultWriterProps())
 	if err != nil {
 		return nil, err

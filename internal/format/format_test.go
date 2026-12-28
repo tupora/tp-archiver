@@ -6,8 +6,10 @@ import (
 	"context"
 	"io"
 	"math"
+	"math/rand/v2"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -54,8 +56,9 @@ func TestJSONL(t *testing.T) {
 	}
 }
 
-func TestParquetRoundTrip(t *testing.T) {
-	data, err := Parquet{}.Encode(sample())
+func parquetTable(t *testing.T, c *core.Chunk) arrow.Table {
+	t.Helper()
+	data, err := Parquet{}.Encode(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +67,47 @@ func TestParquetRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tbl.Release()
+	t.Cleanup(tbl.Release)
+	return tbl
+}
+
+// TestParquetWideRows writes values, and pages, that are larger than the
+// window of the compression, from several goroutines at once.
+func TestParquetWideRows(t *testing.T) {
+	for worker := range 6 {
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			r := rand.New(rand.NewPCG(1, uint64(worker)))
+			c := &core.Chunk{Columns: []core.Column{{Name: "body", Kind: core.KindBytes}}}
+			for i := range 200 {
+				body := make([]byte, 50_000)
+				if i%50 == 0 {
+					body = make([]byte, 3<<20)
+				}
+				for j := range body {
+					body[j] = byte(r.IntN(4)) // compresses to about a quarter
+				}
+				c.Rows = append(c.Rows, []any{body})
+			}
+			tbl := parquetTable(t, c)
+			n := 0
+			for _, part := range tbl.Column(0).Data().Chunks() {
+				for i := range part.Len() {
+					if !bytes.Equal(part.(*array.Binary).Value(i), c.Rows[n][0].([]byte)) {
+						t.Fatalf("row %d differs", n)
+					}
+					n++
+				}
+			}
+			if n != len(c.Rows) {
+				t.Fatalf("got %d rows", n)
+			}
+		})
+	}
+}
+
+func TestParquetRoundTrip(t *testing.T) {
+	tbl := parquetTable(t, sample())
 	if tbl.NumRows() != 2 || tbl.NumCols() != 5 {
 		t.Fatalf("got %d rows, %d columns", tbl.NumRows(), tbl.NumCols())
 	}

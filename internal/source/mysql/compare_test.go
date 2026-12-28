@@ -196,7 +196,7 @@ func watchMemory() func() float64 {
 				// A process may end at any time, so errors are not a problem.
 				if status, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
 					if name, mb := peakMemory(string(status)); strings.HasPrefix(name, "tp-archiver") || name == "pt-archiver" {
-						peaks[dir] = mb
+						peaks[dir] = max(peaks[dir], mb) // one that is exiting reports none
 					}
 				}
 			}
@@ -398,6 +398,9 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 			c.Fatalf("%s: dry run: %v\n%s", label, err, out)
 		}
 		c.queries[label] = strings.Join(all[len(all)-1], " ") + "\n" + out
+	}
+	if !described && st.Name == "tp-archiver, default options" {
+		c.explain(where)
 	}
 	c.restart()
 
