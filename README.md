@@ -85,6 +85,8 @@ affected and are read without it.
 
 Do not change the table's columns while a job runs.
 
+**Use a new job name for another table or database.** Otherwise one archive holds rows of both.
+
 Do not run the same job twice at the same time. The Helm chart prevents this.
 
 ### Options in the MySQL DSN
@@ -141,8 +143,8 @@ to UTC. Before the next run, do one of these:
 
 Either way the job copies the table again from the start, so rows it had already copied are
 archived a second time. **Never delete `state.json`**: chunk numbers would start at 0 again,
-and new files would replace older ones, which may hold the only copy of their rows. `verify`
-and `restore` need the file, too.
+and new files would replace older ones, which may hold the only copy of their rows. An older
+copy of the file from a backup does the same harm. `verify` and `restore` need the file, too.
 
 ## Checking an archive
 
@@ -162,17 +164,35 @@ access is denied, the log says so and does not call the file missing. After thre
 in a row, the check of that job stops.
 
 - S3 only says that a file is missing if the user has `s3:ListBucket`. Without it, a missing
-  file looks like denied access. `s3:GetObject` is needed as well.
+  file looks like denied access, and `verify` and `restore` fail. `s3:GetObject` is needed as well.
 - **A gap in the numbers is not always a loss.** A failed run uses up numbers without
   finishing their chunks. Those rows were not deleted. `state.json` lists these numbers, and
   they are not problems.
 - Versions before the `verify` command did not record them. A missing manifest from that time
   is reported as a problem that may be harmless, and the log compares the number of rows in
   the manifests with the number that the job counted. This is a hint and no proof.
-- A chunk can exist after the last number in `state.json` if a run died at that moment. Its
-  rows were not deleted, so it is not checked, and the next run replaces it. The log mentions
-  it, because a `state.json` that was deleted or replaced looks the same.
+- `verify` also looks for chunks after the last number in `state.json`, unless you use `-to`.
+  See the next section.
 - A `purge` job keeps no copy, so there is nothing to check.
+
+### If `state.json` does not know of some chunks
+
+There are two causes, and `verify` and `restore` use the times in the files to tell them apart:
+
+- **`state.json` was deleted, or replaced by an older copy.** The chunks that it does not know of
+  can hold the only copy of their rows. `verify` reports a problem, and `restore` stops.
+- **A run died while it wrote them.** Their rows were not deleted, and the next run replaces these
+  files. The log has a warning with their number, and they are left out.
+
+The times cannot always show the first cause: not if the copy was made during a run, nor if an
+older version created `state.json`. Then you see the warning, too. A run that died leaves at most
+as many chunks as the job has `workers`. **If there are more, treat it as the first cause.**
+
+To repair it, suspend the job first, because its next run would overwrite those chunks. Put the
+newest `state.json` back. If there is none, edit the file: set `next_seq` to one more than the
+highest number in the names of the job's files, and remove `unfinished_from`. Then run `verify`.
+It reports numbers without a manifest as problems that may be harmless. Chunks that were already
+overwritten are lost.
 
 ## Restoring rows
 
@@ -205,18 +225,27 @@ What you can rely on:
   from the highest number to the lowest. If you restore ranges one by one, start with the
   highest. There is one exception: if a row changed its `order_by` value during a run with
   several `readers`, either version can be restored.
+- **Rows of different tables are not mixed.** Without `-table`, the rows must be from the table in
+  the config. If the archive has rows of several tables, the restore stops before it inserts any,
+  and says which chunks to restore separately. Archives of versions before the `restore` command
+  do not say which table their rows are from, and no archive says which database.
 - **An interrupted restore can be run again.** It goes on where it stopped.
 - Each file is compared with its manifest before any of its rows are inserted. The restore stops
   at the first file that is missing or damaged. You can restore the chunks before and after it
   with `-from` and `-to`. If it held the newest version of a row, an older one may then come back.
 - **Rows come back exactly as they were archived, or not at all.** Each chunk is one transaction.
   Before it is committed, its rows are read again and compared with the archive. If the table or a
-  trigger would change a value, the restore stops with an error and undoes the chunk.
+  trigger would change a value, the restore stops with an error and undoes the chunk. What the
+  archive does not hold cannot be compared, see [JSON](#json-columns).
 
 The table must exist, use InnoDB or another engine with transactions, and have the same columns
 and types as when the rows were archived. If columns were added or removed since then, the restore
 stops with an error. Create a table with the old columns, and copy the rows from there with your
 own `INSERT ... SELECT`. Do not change the table while a restore runs.
+
+The restore also stops if a type was changed so that values would read the same but mean something
+else, such as from DOUBLE to FLOAT or from TIMESTAMP to DATETIME. Archives of versions before the
+`restore` command do not record the types, so there this is not noticed.
 
 - The user needs SELECT and INSERT on the whole table. A dry run needs only SELECT.
 - **Foreign keys are checked.** If a parent row is missing, the restore stops and says so, so
@@ -225,11 +254,12 @@ own `INSERT ... SELECT`. Do not change the table while a restore runs.
   does not check the restored rows later, so look for missing parents yourself.
 - If another row has the same value in a unique index, the restore stops. It never replaces or
   skips such a row.
+- If a text `key` was archived in two spellings that the table takes for the same, such as `abc` and
+  `ABC`, the table cannot hold both, and the restore stops. Restore into another table where the key
+  has a collation that tells them apart, such as `utf8mb4_bin`, and copy the rows that you want.
 - `INSERT` triggers run for restored rows.
 - Generated columns are computed again, and must give the archived value. MariaDB sets new
   `row_start` and `row_end` times.
-- In a JSON column of MySQL, a number that was stored as DECIMAL comes back as DOUBLE, such as
-  `1.1` for `1.10`. If digits would be lost, the restore stops.
 - Use the same `time_zone` in the DSN as the archive job, or none if that had none. Otherwise
   TIMESTAMP values are off by the difference. The archive does not record the zone, so this
   cannot be checked. Versions that did not use UTC used the server's time zone.
@@ -237,6 +267,21 @@ own `INSERT ... SELECT`. Do not change the table while a restore runs.
   do not say it either, so the types of the table's columns decide. For such an archive, make
   sure that no column has changed between text and binary.
 - The names in `source.table` and `-table` must be tables. Views are refused.
+
+### JSON columns
+
+MySQL can keep values inside JSON that are not JSON types, for example from
+`JSON_OBJECT('at', NOW())`. The archive has only the text of the document. So after a restore:
+
+- **Dates, times and binary values inside JSON are strings** with the same text. `JSON_TYPE` then
+  says `STRING`, and comparing them with a DATETIME, for example, can give another result.
+- Numbers that were stored as DECIMAL are DOUBLE or INTEGER, such as `1.1` for `1.10`. If digits
+  would be lost, the restore stops.
+
+Documents that were stored as JSON text do not have such values. MariaDB stores JSON as text and is
+not affected.
+
+### Speed and memory
 
 The restore holds one chunk in memory. 300,000 small rows took 12 s in a small test, with a
 peak of 38 MB.
