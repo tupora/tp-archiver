@@ -47,6 +47,8 @@ type compareStrategy struct {
 	// Jobs splits tp-archiver's work like pt-archiver's: that many commands run
 	// at once, each with its own date range. Zero means one.
 	Jobs int
+	Tool string // diagnostic: another build of tp-archiver
+	Diag string // diagnostic: TP_DIAG
 }
 
 // The manual says that --bulk-delete implies --commit-each. Without the
@@ -60,6 +62,18 @@ var (
 )
 
 var compareStrategies = map[string][]compareStrategy{
+	"purge": {
+		{Name: "old", ByDate: true, Workers: 1, Tool: "tp-archiver-old"},
+		{Name: "d336f29", ByDate: true, Workers: 1},
+		{Name: "d336f29, whole rows", ByDate: true, Workers: 1, Diag: "full"},
+		{Name: "d336f29, whole rows, read and delete in turn", ByDate: true, Workers: 1, Diag: "full,inturn"},
+		{Name: "load half of the chunk from the back", ByDate: true, Workers: 1, Diag: "half"},
+		{Name: "load all of the chunk from the back", ByDate: true, Workers: 1, Diag: "all"},
+		{Name: "d336f29, 2 workers", ByDate: true, Workers: 2},
+	},
+}
+
+var _ = map[string][]compareStrategy{
 	"purge": {
 		{Name: "pt-archiver, default options", PT: []string{}, Workers: 1},
 		{Name: "pt-archiver, 1000 rows per commit", PT: ptRows, Workers: 1},
@@ -198,7 +212,7 @@ func watchMemory() func() float64 {
 			for _, dir := range dirs {
 				// A process may end at any time, so errors are not a problem.
 				if status, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
-					if name, mb := peakMemory(string(status)); name == "tp-archiver" || name == "pt-archiver" {
+					if name, mb := peakMemory(string(status)); strings.HasPrefix(name, "tp-archiver") || name == "pt-archiver" {
 						peaks[dir] = max(peaks[dir], mb) // one that is exiting reports none
 					}
 				}
@@ -256,7 +270,7 @@ func (c *comparison) commands(kind string, sc benchScenario, st compareStrategy,
 	var all [][]string
 	if st.PT == nil {
 		for i := range max(1, st.Jobs) {
-			all = append(all, []string{"tp-archiver", "run", "-config", configPath(dir, i)})
+			all = append(all, []string{"env", "TP_DIAG=" + st.Diag, cmp.Or(st.Tool, "tp-archiver"), "run", "-config", configPath(dir, i)})
 		}
 		return all
 	}
@@ -412,6 +426,11 @@ func (c *comparison) run(kind string, sc benchScenario, st compareStrategy, rep 
 	out, err := c.tools(all)
 	res.Seconds = time.Since(start).Seconds()
 	res.MemoryMB = memory()
+	for line := range strings.Lines(out) {
+		if strings.HasPrefix(line, "DIAG") {
+			c.Logf("%s: %s", label, strings.TrimSpace(line))
+		}
+	}
 	delta := make([]int64, len(names))
 	for i, name := range names {
 		delta[i] = c.status(name) - before[i]

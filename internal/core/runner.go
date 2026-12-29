@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -109,6 +111,11 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(1, o.Workers))
 	submit := func(seq int, chunk *Chunk) {
+		if strings.Contains(os.Getenv("TP_DIAG"), "inturn") { // diagnostic
+			err := r.process(gctx, seq, chunk)
+			g.Go(func() error { return err })
+			return
+		}
 		g.Go(func() error { return r.process(gctx, seq, chunk) })
 	}
 	var status string

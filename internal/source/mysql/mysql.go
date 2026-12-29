@@ -254,7 +254,7 @@ func (s *Source) lastCursor(c *core.Chunk) (any, error) {
 }
 
 // ReadChunk implements core.Reader.
-func (s *Source) ReadChunk(ctx context.Context, cursor any, limit int) (*core.Chunk, error) {
+func (s *Source) readChunk(ctx context.Context, cursor any, limit int) (*core.Chunk, error) {
 	if s.finished {
 		return nil, nil
 	}
@@ -482,7 +482,7 @@ func convert(v any, kind core.Kind) (any, error) {
 // DeleteChunk implements core.Source. It re-applies the where condition, so a
 // row that stopped matching since it was read is left alone. Deadlocks and
 // lock timeouts are retried: the server has rolled the statement back.
-func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) {
+func (s *Source) deleteChunk(ctx context.Context, c *core.Chunk) (int64, error) {
 	if len(c.Keys) == 0 {
 		return 0, nil
 	}
@@ -549,6 +549,7 @@ func (s *Source) Lag(ctx context.Context) (time.Duration, error) {
 
 // Close implements core.Source.
 func (s *Source) Close() error {
+	diagReport()
 	var err error
 	if s.replica != nil {
 		err = s.replica.Close()
