@@ -15,11 +15,39 @@ scheduler can run it: a Kubernetes CronJob, Argo, cron or CI.
 There is no restore command yet. Archives are ordinary Parquet or JSONL files that
 other tools can read.
 
-## Quick start
+## Install
+
+Each [release](https://github.com/tupora/tp-archiver/releases) publishes these, all with the
+same version. If that page is still empty, there is no release yet: use Go, or build the
+image with `docker build -t <registry>/tp-archiver .` and set `image.repository` in the chart.
+
+- **Binaries** for Linux and macOS, on amd64 and arm64. `checksums.txt` holds their SHA-256
+  checksums:
+
+  ```bash
+  sha256sum --check --ignore-missing checksums.txt
+  tar -xzf tp-archiver_0.1.0_linux_amd64.tar.gz
+  ```
+
+- **Container image**, for amd64 and arm64: `ghcr.io/tupora/tp-archiver:0.1.0`. The tag
+  `latest` is the highest version that is not a pre-release.
+- **Helm chart**, which runs the image of the same version:
+
+  ```bash
+  helm install tp-archiver oci://ghcr.io/tupora/charts/tp-archiver --version 0.1.0 -f values.yaml
+  ```
+
+Image tags and chart versions have no `v`, unlike the Git tag `v0.1.0`. To check that a file
+or image was built by this repository's release workflow, run `gh attestation verify` with
+`--repo tupora/tp-archiver` and the file or `oci://ghcr.io/tupora/tp-archiver:0.1.0`.
+
+With Go:
 
 ```bash
 go install github.com/tupora/tp-archiver/cmd/tp-archiver@latest
 ```
+
+## Quick start
 
 Copy [examples/config.yaml](examples/config.yaml) to `tp-archiver.yaml`, edit it, then:
 
@@ -256,15 +284,14 @@ that leaves out very recent rows, so that transactions still in progress are not
 
 ## Scheduling
 
-- **Kubernetes:** the Helm chart in [charts/tp-archiver](charts/tp-archiver) creates one
-  CronJob per schedule. For a single run, use [examples/kubernetes-job.yaml](examples/kubernetes-job.yaml).
+- **Kubernetes:** the Helm chart creates one CronJob per schedule. Its settings are in
+  [values.yaml](charts/tp-archiver/values.yaml). For a single run, use [examples/kubernetes-job.yaml](examples/kubernetes-job.yaml).
 - **Argo CD:** [examples/argocd-application.yaml](examples/argocd-application.yaml) deploys
-  the chart. Argo CD manages the CronJob, and Kubernetes runs it on schedule.
+  the published chart. Argo CD manages the CronJob, and Kubernetes runs it on schedule.
 - **Argo Workflows:** [examples/argo-cronworkflow.yaml](examples/argo-cronworkflow.yaml).
 - **cron:** `0 2 * * * tp-archiver run -config /etc/tp-archiver.yaml`
 
-No container image is published yet. Build one with `docker build -t <registry>/tp-archiver .`
-and set `image.repository` in the chart.
+The chart and the examples use the published image. See [Install](#install).
 
 Logs are JSON on stderr. The exit code is 0 on success, 1 if a job failed, and 2 for a bad
 config or bad usage.
