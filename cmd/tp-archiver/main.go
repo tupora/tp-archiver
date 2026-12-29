@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -25,6 +26,15 @@ import (
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
+
+// versionOf returns set, the version given at build time. "go install ...@v1.2.3"
+// gives none, but Go records the module's version in the binary.
+func versionOf(set string, info *debug.BuildInfo) string {
+	if set != "dev" || info == nil || info.Main.Version == "" || info.Main.Version == "(devel)" {
+		return set
+	}
+	return info.Main.Version
+}
 
 const usage = `tp-archiver moves old database rows to cheaper storage.
 
@@ -65,7 +75,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return 0
 	case "version":
-		fmt.Fprintln(stdout, version)
+		info, _ := debug.ReadBuildInfo()
+		fmt.Fprintln(stdout, versionOf(version, info))
 		return 0
 	case "run":
 		dryRun = fs.Bool("dry-run", false, "")

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -88,6 +89,29 @@ func TestForeignKeysSetting(t *testing.T) {
 	}
 }
 
+// TestVersionOf checks that a release build prints its tag, and that "go install"
+// prints the version it was asked for.
+func TestVersionOf(t *testing.T) {
+	module := func(v string) *debug.BuildInfo {
+		return &debug.BuildInfo{Main: debug.Module{Version: v}}
+	}
+	for _, tc := range []struct {
+		name, set string
+		info      *debug.BuildInfo
+		want      string
+	}{
+		{"release build", "v0.1.0", module("v0.0.0-20260101000000-abcdefabcdef+dirty"), "v0.1.0"},
+		{"go install", "dev", module("v0.1.0"), "v0.1.0"},
+		{"go run", "dev", module("(devel)"), "dev"},
+		{"no module version", "dev", module(""), "dev"},
+		{"no build info", "dev", nil, "dev"},
+	} {
+		if got := versionOf(tc.set, tc.info); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestCLI(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
@@ -119,6 +143,7 @@ jobs:
 	}{
 		{"no command", nil, 2, []string{"Usage:"}},
 		{"help", []string{"help"}, 0, []string{"Usage:"}},
+		{"version", []string{"version"}, 0, []string{"dev"}},
 		{"unknown command", []string{"nope"}, 2, []string{`unknown command "nope"`}},
 		{"unknown flag", []string{"run", "-nope"}, 2, []string{"-nope"}},
 		{"missing config", []string{"validate", "-config", path + "x"}, 2, []string{"config.yamlx"}},

@@ -1,4 +1,4 @@
-# Argo CD keeps the chart in sync with Git. Kubernetes runs the CronJob.
+# Argo CD installs the published chart. Kubernetes runs the CronJob.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -7,9 +7,9 @@ metadata:
 spec:
   project: default
   source:
-    repoURL: https://github.com/tupora/tp-archiver
-    targetRevision: main # pin a tag or commit in production
-    path: charts/tp-archiver
+    repoURL: ghcr.io/tupora/charts # an OCI registry: Argo CD wants no oci:// here
+    chart: tp-archiver
+    targetRevision: 0.1.0 # a release, without the v; it also selects the image
     helm:
       valuesObject:
         schedules:

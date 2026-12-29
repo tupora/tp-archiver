@@ -1,0 +1,135 @@
+name: Release
+
+# See "Releasing" in CONTRIBUTING.md. The steps are in scripts/release.sh. Each job
+# publishes only what refers to things that the jobs before it have published, and
+# leaves alone what is there already, so failed jobs can be run again.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# One release at a time, so that an older one cannot take "latest" from a newer one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# Tag names can hold shell code. Use "$GITHUB_REF_NAME" in scripts and never the
+# github.ref_name expression.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: scripts/release.sh check "$GITHUB_REF_NAME"
+
+  test:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  archives:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker buildx create --use
+      - run: scripts/release.sh archives "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives
+          path: dist
+          if-no-files-found: error
+          overwrite: true
+
+  image:
+    needs: [test, archives]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # to sign the attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The tag may have moved since the first job, if this is a second attempt.
+      - run: scripts/release.sh check "$GITHUB_REF_NAME"
+      - run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+        env:
+          TOKEN: ${{ github.token }}
+      - run: docker buildx create --use
+      - id: push
+        run: scripts/release.sh push-image "$GITHUB_REF_NAME"
+      - uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/tupora/tp-archiver
+          subject-digest: ${{ steps.push.outputs.digest }}
+
+  # The chart runs the image of the same version.
+  chart:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+        env:
+          TOKEN: ${{ github.token }}
+      - run: scripts/release.sh chart "$GITHUB_REF_NAME"
+      - run: scripts/release.sh push-chart "$GITHUB_REF_NAME"
+
+  release:
+    needs: [archives, image, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write # to sign the attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: archives
+          path: dist
+      - run: scripts/release.sh check "$GITHUB_REF_NAME"
+      - run: scripts/release.sh check-public "$GITHUB_REF_NAME"
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/checksums.txt
+      - run: scripts/release.sh publish "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  latest:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+        env:
+          TOKEN: ${{ github.token }}
+      - run: scripts/release.sh latest "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

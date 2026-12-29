@@ -2,5 +2,10 @@ apiVersion: v2
 name: tp-archiver
 description: Moves old database rows to cheaper storage on a schedule
 type: application
+home: https://github.com/tupora/tp-archiver
+sources:
+  - https://github.com/tupora/tp-archiver
+# A release sets both versions from its tag. These are only for a chart that is
+# installed from a checkout.
 version: 0.1.0
 appVersion: "0.1.0"
