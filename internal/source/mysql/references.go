@@ -16,6 +16,7 @@ import (
 // delete or change the child rows with it, or refuse to delete it.
 type reference struct {
 	schema, table string // the child table
+	name          string // unique in the schema
 	columns       []string
 	parents       []string // the columns of the source table, in the same order
 	// skipOwn says that a row may be deleted if only it refers to itself. The
@@ -70,34 +71,35 @@ func (s *Source) findReferences(ctx context.Context) ([]reference, error) {
 		return nil, err
 	}
 	children, err := s.listChildren(ctx, parent, fold)
+	if err != nil || len(children) == 0 {
+		return nil, err
+	}
+	refs, err := s.describeChildren(ctx, parent, children, fold)
 	if err != nil {
 		return nil, err
 	}
-	var parentTypes map[string]string
-	if len(children) > 0 {
-		if parentTypes, err = s.columnTypes(ctx, parent.schema, parent.table); err != nil {
+	types, err := s.columnTypes(ctx, parent, fold)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range refs {
+		if err := s.checkChild(ctx, r, types, fold); err != nil {
 			return nil, err
 		}
 	}
-	var all []reference
-	for _, c := range children {
-		refs, err := s.describeChild(ctx, parent, c, fold)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range refs {
-			if err := s.checkChild(ctx, r, parentTypes); err != nil {
-				return nil, err
-			}
-		}
-		all = append(all, refs...)
-	}
-	return all, nil
+	return refs, nil
 }
 
 type tableName struct{ schema, table string }
 
 func (t tableName) String() string { return quote(t.schema) + "." + quote(t.table) }
+
+// is reports whether both are the same table. Comparing the names in a query is
+// not enough: information_schema can ignore case and accents where the names of
+// tables do not.
+func (t tableName) is(other tableName, fold bool) bool {
+	return sameName(t.schema, other.schema, fold) && sameName(t.table, other.table, fold)
+}
 
 // locate returns the name of the table as the server stores it, and whether the
 // server ignores the case of table names.
@@ -271,43 +273,69 @@ func sameName(listed, name string, fold bool) bool {
 	})
 }
 
-// describeChild finds the columns of the foreign keys of one child table. The
-// user can only see them with rights to that table, so it is an error if there
+// describeChildren finds the columns of the foreign keys of the child tables. The
+// user can only see them with rights to those tables, so it is an error if there
 // are fewer columns than InnoDB lists.
-func (s *Source) describeChild(ctx context.Context, parent tableName, c *child, fold bool) ([]reference, error) {
-	schema, table, _ := strings.Cut(c.name, "/")
-	candidates := []tableName{{schema, table}}
-	if !c.exact {
-		var err error
-		if candidates, err = s.tablesLike(ctx, c.name, fold); err != nil {
-			return nil, err
-		}
-	}
+func (s *Source) describeChildren(ctx context.Context, parent tableName, children []*child, fold bool) ([]reference, error) {
 	var refs []reference
-	visible := 0
-	for _, t := range candidates {
-		found, err := s.visibleKeys(ctx, t, parent)
+	var inexact []string
+	listed := 0
+	for _, c := range children {
+		schema, table, _ := strings.Cut(c.name, "/")
+		candidates := []tableName{{schema, table}}
+		if !c.exact {
+			inexact = append(inexact, fmt.Sprintf("%q", c.name))
+			var err error
+			if candidates, err = s.tablesLike(ctx, c.name, fold); err != nil {
+				return nil, err
+			}
+		}
+		found, err := s.keysOf(ctx, candidates, parent, fold)
 		if err != nil {
 			return nil, err
 		}
-		for i := range found {
-			found[i].skipOwn = t == parent && !c.restricts
-			visible += len(found[i].columns)
+		if n := countColumns(found); n < c.columns {
+			name := fmt.Sprintf("the table that InnoDB lists as %q", c.name)
+			if len(candidates) == 1 {
+				name = candidates[0].String()
+			}
+			return nil, s.hiddenError(name, n, c.columns, c.similar)
 		}
-		refs = append(refs, found...)
+		for _, r := range found {
+			// The names of several children can stand for the same table.
+			i := slices.IndexFunc(refs, func(o reference) bool { return o.child() == r.child() && o.name == r.name })
+			if i < 0 {
+				r.skipOwn = r.schema == parent.schema && r.table == parent.table
+				i, refs = len(refs), append(refs, r)
+			}
+			refs[i].skipOwn = refs[i].skipOwn && !c.restricts
+		}
+		listed += c.columns
 	}
-	if visible < c.columns {
-		name := fmt.Sprintf("the table that InnoDB lists as %q", c.name)
-		if len(candidates) == 1 {
-			name = candidates[0].String()
-		}
-		err := fmt.Errorf("this user can see %d of the %d columns of its foreign keys", visible, c.columns)
-		if c.similar {
-			err = fmt.Errorf("%w; they may also refer to a table whose name differs from %q only in letters outside A to Z, which this server does not list exactly", err, s.cfg.Table)
-		}
-		return nil, s.childError(name, err)
+	// Such a table can hide one that the user cannot see. But InnoDB lists every
+	// foreign key once, so the totals are only equal if all of them are visible.
+	if visible := countColumns(refs); visible < listed {
+		return nil, s.hiddenError("all tables that InnoDB lists as "+strings.Join(inexact, " or "), visible, listed,
+			slices.ContainsFunc(children, func(c *child) bool { return c.similar }))
 	}
 	return refs, nil
+}
+
+func countColumns(refs []reference) (n int) {
+	for _, r := range refs {
+		n += len(r.columns)
+	}
+	return n
+}
+
+// hiddenError says that the user cannot see all foreign keys of child. similar
+// says that those may refer to a table with a similar name instead.
+func (s *Source) hiddenError(child string, visible, listed int, similar bool) error {
+	err := fmt.Errorf("this user can see %d of the %d columns of its foreign keys", visible, listed)
+	if similar {
+		err = fmt.Errorf("%w; they may also refer to a table whose name differs from %q only in letters outside A to Z, which this server does not list exactly", err, s.cfg.Table)
+	}
+	return s.childError(child, err)
 }
 
 // tablesLike returns the tables that a listed name can stand for. It asks for
@@ -331,29 +359,44 @@ func (s *Source) tablesLike(ctx context.Context, listed string, fold bool) ([]ta
 	return found, rows.Err()
 }
 
-// visibleKeys returns the foreign keys from one table to another that the user
-// has the rights to see.
-func (s *Source) visibleKeys(ctx context.Context, child, parent tableName) ([]reference, error) {
+// keysOf returns the foreign keys from some tables to the parent that the user has
+// the rights to see.
+func (s *Source) keysOf(ctx context.Context, children []tableName, parent tableName, fold bool) ([]reference, error) {
+	var all []reference
+	for _, child := range children {
+		refs, err := s.visibleKeys(ctx, child, parent, fold)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, refs...)
+	}
+	return all, nil
+}
+
+func (s *Source) visibleKeys(ctx context.Context, child, parent tableName, fold bool) ([]reference, error) {
 	// Without the first two conditions, MySQL 5.7 and MariaDB would open every
 	// table on the server.
-	rows, err := s.db.QueryContext(ctx, `SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME
+	rows, err := s.db.QueryContext(ctx, `SELECT TABLE_SCHEMA, TABLE_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME,
+			CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME
 		FROM information_schema.KEY_COLUMN_USAGE
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
-		ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION`, child.schema, child.table, parent.schema, parent.table)
+		ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`, child.schema, child.table, parent.schema, parent.table)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var refs []reference
-	var last string
 	for rows.Next() {
+		var from, to tableName
 		var name, column, parentColumn string
-		if err := rows.Scan(&name, &column, &parentColumn); err != nil {
+		if err := rows.Scan(&from.schema, &from.table, &to.schema, &to.table, &name, &column, &parentColumn); err != nil {
 			return nil, err
 		}
-		if len(refs) == 0 || name != last {
-			refs = append(refs, reference{schema: child.schema, table: child.table})
-			last = name
+		if !from.is(child, fold) || !to.is(parent, fold) {
+			continue
+		}
+		if n := len(refs); n == 0 || refs[n-1].name != name {
+			refs = append(refs, reference{schema: from.schema, table: from.table, name: name})
 		}
 		r := &refs[len(refs)-1]
 		r.columns, r.parents = append(r.columns, column), append(r.parents, parentColumn)
@@ -368,7 +411,7 @@ func (s *Source) childError(child string, err error) error {
 
 // checkChild makes sure that the columns of a foreign key can be read, and that
 // comparing them finds the same rows as the server does when it deletes.
-func (s *Source) checkChild(ctx context.Context, r reference, parentTypes map[string]string) error {
+func (s *Source) checkChild(ctx context.Context, r reference, parents tableTypes, fold bool) error {
 	cols := make([]string, len(r.columns))
 	for i, c := range r.columns {
 		cols[i] = quote(c)
@@ -380,13 +423,20 @@ func (s *Source) checkChild(ctx context.Context, r reference, parentTypes map[st
 	if err != nil {
 		return s.childError(r.child(), err)
 	}
-	types, err := s.columnTypes(ctx, r.schema, r.table)
+	children, err := s.columnTypes(ctx, tableName{r.schema, r.table}, fold)
 	if err != nil {
 		return err
 	}
 	for i := range r.columns {
-		child, parent := types[strings.ToLower(r.columns[i])], parentTypes[strings.ToLower(r.parents[i])]
-		if child == "" || child != parent {
+		child, err := children.of(r.columns[i])
+		if err != nil {
+			return err
+		}
+		parent, err := parents.of(r.parents[i])
+		if err != nil {
+			return err
+		}
+		if child != parent {
 			return fmt.Errorf("foreign key %s: the columns %q (%s) and %q (%s) must have the same type, character set and collation, because the server compares them differently otherwise; change one of them, %s",
 				r, r.columns[i], child, r.parents[i], parent, orIgnore)
 		}
@@ -394,37 +444,65 @@ func (s *Source) checkChild(ctx context.Context, r reference, parentTypes map[st
 	return nil
 }
 
-// columnTypes describes the columns of a table by what matters when values of
-// two of them are compared. The names are in lower case.
-func (s *Source) columnTypes(ctx context.Context, schema, table string) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLLATION_NAME
-		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, schema, table)
+// tableTypes describes the columns of a table by what matters when values of two
+// of them are compared. The names are in lower case. Columns that the user has no
+// right to are missing.
+type tableTypes struct {
+	tableName
+	types map[string]string
+}
+
+func (t tableTypes) of(column string) (string, error) {
+	kind := t.types[strings.ToLower(column)]
+	if kind == "" {
+		return "", fmt.Errorf("this user cannot read the column %q, which a foreign key uses, so it is not known which rows are referred to; run GRANT SELECT ON %s TO the user in the DSN, %s", column, t, orIgnore)
+	}
+	return kind, nil
+}
+
+func (s *Source) columnTypes(ctx context.Context, t tableName, fold bool) (tableTypes, error) {
+	types := tableTypes{t, map[string]string{}}
+	rows, err := s.db.QueryContext(ctx, `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, COLLATION_NAME
+		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, t.schema, t.table)
 	if err != nil {
-		return nil, err
+		return types, err
 	}
 	defer rows.Close()
-	types := map[string]string{}
 	for rows.Next() {
+		var of tableName
 		var name, dataType, columnType string
 		var collation sql.NullString
-		if err := rows.Scan(&name, &dataType, &columnType, &collation); err != nil {
-			return nil, err
+		if err := rows.Scan(&of.schema, &of.table, &name, &dataType, &columnType, &collation); err != nil {
+			return types, err
 		}
-		types[strings.ToLower(name)] = comparedAs(dataType, columnType, collation.String)
+		if of.is(t, fold) {
+			types.types[strings.ToLower(name)] = comparedAs(dataType, columnType, collation.String)
+		}
 	}
 	return types, rows.Err()
 }
 
+// comparedAs returns the same text for two columns only if a foreign key and a
+// query agree on which of their values are equal.
 func comparedAs(dataType, columnType, collation string) string {
 	t := strings.ToLower(dataType)
-	switch {
-	case t == "enum" || t == "set":
-		// A foreign key compares member numbers, but a query compares names.
+	switch t {
+	case "enum", "set", "decimal", "datetime", "time", "timestamp":
+		// A foreign key compares the stored bytes: member numbers instead of
+		// names, and digits without the place of the decimal point.
 		t = columnType
-	case t == "varchar" || t == "varbinary":
-		t = strings.TrimPrefix(t, "var") // the length does not matter
-	case strings.Contains(strings.ToLower(columnType), "unsigned"):
-		t += " unsigned"
+	case "varbinary":
+		t = "binary" // the length does not matter
+	case "varchar":
+		// The server ignores the spaces that fill up a CHAR. A query only does
+		// so if the collation ignores spaces at the end.
+		if !strings.Contains(collation, "_0900_") && !strings.Contains(collation, "nopad") {
+			t = "char"
+		}
+	default:
+		if strings.Contains(strings.ToLower(columnType), "unsigned") {
+			t += " unsigned"
+		}
 	}
 	return strings.TrimSpace(t + " " + collation)
 }

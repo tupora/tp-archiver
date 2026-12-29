@@ -130,8 +130,11 @@ The job also stops with an error if:
 - The index that a foreign key uses in the table is invisible or ignored.
 - The foreign key refers to columns that are not unique, and MySQL 5.7 runs with
   `innodb_locks_unsafe_for_binlog`, which turns off the locks that the delete needs.
-- The two columns of a foreign key differ in type, character set or collation, or in the
-  members of an ENUM. This is only possible in unusual cases.
+- The two columns of a foreign key differ in type, character set or collation, in the members
+  of an ENUM, or in the digits of a DECIMAL or a time. The server allows this in some cases,
+  but compares such values differently than a query does. This also applies to a CHAR and a
+  VARCHAR with a collation that does not ignore spaces at the end (`utf8mb4_0900_*` and
+  `*_nopad_*`).
 - MySQL 5.7 or MariaDB cannot list the foreign key exactly. This can happen when the names of
   two tables differ only in letters outside A to Z, or when a name has many of them.
 

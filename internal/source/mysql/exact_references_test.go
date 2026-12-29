@@ -121,6 +121,21 @@ func (r *refsDB) want(q string, want ...string) {
 	}
 }
 
+// limitedUser creates the user tp_test_refs without any rights, and returns the DSN
+// to connect as it.
+func (r *refsDB) limitedUser() string {
+	r.Helper()
+	cfg, err := mysql.ParseDSN(r.dsn)
+	if err != nil {
+		r.Fatal(err)
+	}
+	cfg.User, cfg.Passwd = "tp_test_refs", "test"
+	r.exec("DROP USER IF EXISTS tp_test_refs")
+	r.exec("CREATE USER tp_test_refs IDENTIFIED BY 'test'")
+	r.Cleanup(func() { r.exec("DROP USER tp_test_refs") })
+	return cfg.FormatDSN()
+}
+
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func (r *refsDB) open(cfg Config) *Source {
@@ -572,16 +587,14 @@ func TestExactReferencesRefused(t *testing.T) {
 	child := quote(otherRefs) + ".`c`"
 	r.exec("CREATE TABLE " + child + " (n INT PRIMARY KEY, a INT, note INT, FOREIGN KEY (a) REFERENCES " + quote(refsName) + ".t (x) ON DELETE CASCADE) ENGINE=InnoDB")
 	r.exec("CREATE TABLE sizes (id INT PRIMARY KEY, size ENUM('s','l') UNIQUE) ENGINE=InnoDB")
+	r.exec("CREATE TABLE prices (id INT PRIMARY KEY, price DECIMAL(4,2) UNIQUE) ENGINE=InnoDB")
+	r.exec("CREATE TABLE offers (n INT PRIMARY KEY, price DECIMAL(4,0), FOREIGN KEY (price) REFERENCES prices (price) ON DELETE CASCADE) ENGINE=InnoDB")
+	// The server takes 5 for a reference to 0.05.
+	r.exec("INSERT INTO prices VALUES (1, 0.05)")
+	r.exec("INSERT INTO offers VALUES (1, 5)")
 	r.exec("CREATE TABLE shirts (n INT PRIMARY KEY, size ENUM('l','s'), FOREIGN KEY (size) REFERENCES sizes (size)) ENGINE=InnoDB")
 
-	user, err := mysql.ParseDSN(r.dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	user.User, user.Passwd = "tp_test_refs", "test"
-	r.exec("DROP USER IF EXISTS tp_test_refs")
-	r.exec("CREATE USER tp_test_refs IDENTIFIED BY 'test'")
-	defer r.exec("DROP USER tp_test_refs")
+	user := r.limitedUser()
 	r.exec("GRANT SELECT, DELETE ON " + quote(refsName) + ".* TO tp_test_refs")
 
 	const process, onColumn, onChild = "GRANT PROCESS ON *.* TO tp_test_refs", "GRANT SELECT (n, note) ON %s TO tp_test_refs", "GRANT SELECT ON %s TO tp_test_refs"
@@ -602,6 +615,7 @@ func TestExactReferencesRefused(t *testing.T) {
 		{"view", "", "v", "", false, "is a view"},
 		{"no such table", "", "nope", "", false, "nope"},
 		{"other ENUM", "", "sizes", "", false, "must have the same type"},
+		{"other DECIMAL", "", "prices", "", false, "must have the same type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.grant != "" {
@@ -609,7 +623,7 @@ func TestExactReferencesRefused(t *testing.T) {
 			}
 			dsn := r.dsn
 			if tc.limited {
-				dsn = user.FormatDSN()
+				dsn = user
 			}
 			cfg := Config{DSN: withOptions(dsn, tc.options), Table: tc.table, Key: "id", Deletes: true, Logger: quiet}
 			s, err := Open(context.Background(), cfg)
@@ -638,17 +652,10 @@ func TestExactReferencesUnseen(t *testing.T) {
 	r := newRefsDB(t)
 	r.exec("CREATE TABLE `té` (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
 	r.exec("CREATE TABLE `cé` (n INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES `té` (id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
-	user, err := mysql.ParseDSN(r.dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	user.User, user.Passwd = "tp_test_refs", "test"
-	r.exec("DROP USER IF EXISTS tp_test_refs")
-	r.exec("CREATE USER tp_test_refs IDENTIFIED BY 'test'")
-	defer r.exec("DROP USER tp_test_refs")
+	user := r.limitedUser()
 	r.exec("GRANT PROCESS ON *.* TO tp_test_refs")
 	r.exec("GRANT SELECT, DELETE ON `té` TO tp_test_refs")
-	cfg := Config{DSN: user.FormatDSN(), Table: "té", Key: "id", Deletes: true, Logger: quiet}
+	cfg := Config{DSN: user, Table: "té", Key: "id", Deletes: true, Logger: quiet}
 	if s, err := Open(context.Background(), cfg); err == nil {
 		s.Close()
 		t.Fatal("the job may start")
@@ -658,6 +665,129 @@ func TestExactReferencesUnseen(t *testing.T) {
 	r.exec("GRANT SELECT ON `cé` TO tp_test_refs")
 	if s := r.open(cfg); len(s.references) != 1 || s.references[0].table != "cé" {
 		t.Fatalf("found %v", s.references)
+	}
+}
+
+// TestExactReferencesUnseenSimilar has a child that the user cannot see, and one
+// that it can see. Where the server does not list names exactly, the second could
+// be taken for the first.
+func TestExactReferencesUnseenSimilar(t *testing.T) {
+	for _, tc := range []struct{ hidden, visible string }{
+		{"kß", "k中"},
+		{"kß", "kä"},
+		{"ßß", "ß中"},
+		{"ß中", "ßß"},
+	} {
+		t.Run(tc.hidden+" behind "+tc.visible, func(t *testing.T) {
+			r := newRefsDB(t)
+			r.exec("CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB")
+			user := r.limitedUser()
+			r.exec("GRANT PROCESS ON *.* TO tp_test_refs")
+			r.exec("GRANT SELECT, DELETE ON t TO tp_test_refs")
+			for _, name := range []string{tc.hidden, tc.visible} {
+				r.exec("CREATE TABLE " + quote(name) + " (n INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES t (id) ON DELETE CASCADE) ENGINE=InnoDB")
+			}
+			r.exec("GRANT SELECT ON " + quote(tc.visible) + " TO tp_test_refs")
+			cfg := Config{DSN: user, Table: "t", Key: "id", Deletes: true, Logger: quiet}
+			if s, err := Open(context.Background(), cfg); err == nil {
+				s.Close()
+				t.Fatalf("the job may start with %v", s.references)
+			} else if !strings.Contains(err.Error(), "GRANT SELECT ON") {
+				t.Fatal(err)
+			}
+			r.exec("GRANT SELECT ON " + quote(tc.hidden) + " TO tp_test_refs")
+			if s := r.open(cfg); len(s.references) != 2 || s.references[0].table == s.references[1].table {
+				t.Fatalf("found %v", s.references)
+			}
+		})
+	}
+}
+
+// TestExactReferencesUnseenColumn has a user who may not read the column that a
+// foreign key refers to. The error must not blame the type of the column.
+func TestExactReferencesUnseenColumn(t *testing.T) {
+	r := newRefsDB(t)
+	r.exec("CREATE TABLE t (id INT PRIMARY KEY, x INT UNIQUE, note INT) ENGINE=InnoDB")
+	r.exec("CREATE TABLE c (n INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES t (x) ON DELETE CASCADE) ENGINE=InnoDB")
+	r.exec("INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)")
+	r.exec("INSERT INTO c VALUES (1, 2)")
+	user := r.limitedUser()
+	r.exec("GRANT PROCESS ON *.* TO tp_test_refs")
+	r.exec("GRANT SELECT ON c TO tp_test_refs")
+	r.exec("GRANT SELECT (id), DELETE ON t TO tp_test_refs")
+	cfg := Config{DSN: user, Table: "t", Key: "id", Purge: true, KeysOnly: true, Deletes: true, Logger: quiet}
+	s, err := Open(context.Background(), cfg)
+	if err == nil {
+		s.Close()
+	}
+	if want := `cannot read the column "x"`; err == nil || !strings.Contains(err.Error(), want) ||
+		!strings.Contains(err.Error(), "GRANT SELECT ON "+quote(refsName)+".`t`") {
+		t.Fatalf("got error %v, want one that has %s", err, want)
+	}
+	r.exec("GRANT SELECT (x) ON t TO tp_test_refs")
+	r.run(cfg, 1, 1, 1)
+	r.want("SELECT id FROM t", "2")
+}
+
+// TestExactReferencesOtherCase has foreign keys to two tables whose names are equal
+// for information_schema. Only those to the source table count.
+func TestExactReferencesOtherCase(t *testing.T) {
+	r := newRefsDB(t)
+	if fold := r.all("SELECT @@lower_case_table_names"); fold[0] != "0" {
+		t.Skip("the server ignores the case of table names")
+	}
+	for _, name := range []string{"Parent", "pärent"} {
+		t.Run(name, func(t *testing.T) {
+			r := &refsDB{T: t, DB: r.DB, dsn: r.dsn}
+			r.exec("DROP TABLE IF EXISTS c, C, parent, " + quote(name))
+			r.exec("CREATE TABLE parent (id INT PRIMARY KEY, x BIGINT UNIQUE) ENGINE=InnoDB")
+			r.exec("CREATE TABLE " + quote(name) + " (id INT PRIMARY KEY, x INT UNIQUE, code INT UNIQUE) ENGINE=InnoDB")
+			r.exec("CREATE TABLE c (n INT PRIMARY KEY, a INT, b INT, d BIGINT, FOREIGN KEY (a) REFERENCES parent (id) ON DELETE CASCADE," +
+				" FOREIGN KEY (b) REFERENCES " + quote(name) + " (code) ON DELETE CASCADE, FOREIGN KEY (d) REFERENCES parent (x) ON DELETE CASCADE) ENGINE=InnoDB")
+			r.exec("CREATE TABLE C (n INT PRIMARY KEY, a INT, CONSTRAINT other_case FOREIGN KEY (a) REFERENCES " + quote(name) + " (id) ON DELETE CASCADE) ENGINE=InnoDB")
+			r.exec("INSERT INTO parent VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+			r.exec("INSERT INTO " + quote(name) + " VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)")
+			r.exec("INSERT INTO c VALUES (1, 1, 200, 40)")
+			r.exec("INSERT INTO C VALUES (1, 3)")
+			r.run(Config{Table: "parent", Key: "id"}, 1, 1, 2)
+			r.want("SELECT id FROM parent ORDER BY id", "1", "4")
+			r.run(Config{Table: name, Key: "id"}, 1, 1, 1)
+			r.want("SELECT id FROM "+quote(name)+" ORDER BY id", "2", "3")
+			r.want("SELECT * FROM c", "1 1 200 40")
+			r.want("SELECT * FROM C", "1 3")
+		})
+	}
+}
+
+// TestExactReferencesSpaces has a VARCHAR value with a space at the end. For the
+// server, a CHAR without it refers to it. A query finds that only with collations
+// that ignore such spaces, so the job may not start with others.
+func TestExactReferencesSpaces(t *testing.T) {
+	r := newRefsDB(t)
+	for collation, ignores := range map[string]bool{"utf8mb4_bin": true, "utf8mb4_0900_ai_ci": false, "utf8mb4_nopad_bin": false} {
+		t.Run(collation, func(t *testing.T) {
+			r := &refsDB{T: t, DB: r.DB, dsn: r.dsn}
+			if _, err := r.Exec("DO _utf8mb4'a' COLLATE " + collation); err != nil {
+				t.Skip(err)
+			}
+			r.exec("DROP TABLE IF EXISTS c, t")
+			r.exec("CREATE TABLE t (id INT PRIMARY KEY, x VARCHAR(5) UNIQUE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE " + collation)
+			r.exec("CREATE TABLE c (n INT PRIMARY KEY, a CHAR(9), FOREIGN KEY (a) REFERENCES t (x) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE " + collation)
+			r.exec("INSERT INTO t VALUES (1, 'ab ')")
+			r.exec("INSERT INTO c VALUES (1, 'ab')")
+			cfg := Config{DSN: r.dsn, Table: "t", Key: "id", Deletes: true, Logger: quiet}
+			if ignores {
+				r.run(cfg, 1, 1, 0)
+				return
+			}
+			s, err := Open(context.Background(), cfg)
+			if err == nil {
+				s.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "must have the same type") {
+				t.Fatalf("got error %v", err)
+			}
+		})
 	}
 }
 

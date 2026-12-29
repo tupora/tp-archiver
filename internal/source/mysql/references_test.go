@@ -61,6 +61,13 @@ func TestComparedAs(t *testing.T) {
 	if text != comparedAs("char", "char(20)", "utf8mb4_bin") || text == comparedAs("varchar", "varchar(10)", "utf8mb4_general_ci") {
 		t.Error("only the collation of text matters")
 	}
+	if comparedAs("varchar", "varchar(9)", "utf8mb4_0900_bin") == comparedAs("char", "char(9)", "utf8mb4_0900_bin") ||
+		comparedAs("varchar", "varchar(9)", "latin1_nopad_bin") == comparedAs("char", "char(9)", "latin1_nopad_bin") {
+		t.Error("spaces at the end matter with some collations")
+	}
+	if comparedAs("decimal", "decimal(4,2)", "") == comparedAs("decimal", "decimal(4,0)", "") {
+		t.Error("the digits of a DECIMAL matter")
+	}
 	if comparedAs("enum", "enum('a','b')", "x") == comparedAs("enum", "enum('b','a')", "x") {
 		t.Error("the members of an ENUM matter")
 	}
