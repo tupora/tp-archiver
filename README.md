@@ -13,7 +13,8 @@ scheduler can run it: a Kubernetes CronJob, Argo, cron or CI.
 | Formats | Parquet, JSONL, gzipped JSONL | Client-side encryption |
 
 There is no restore command yet. Archives are ordinary Parquet or JSONL files that
-other tools can read.
+other tools can read: see [docs/reading-archives.md](docs/reading-archives.md) for DuckDB,
+Athena and BigQuery.
 
 ## Quick start
 
@@ -46,7 +47,8 @@ Each chunk goes through these steps in order:
 
 A failure at any step leaves the rows in the database, in the archive, or in both. So
 **a crash can archive a chunk twice, but does not lose rows**. Remove duplicates by key
-when you read an archive after a failed run.
+when you read an archive after a failed run
+([how](docs/reading-archives.md#remove-duplicates-first)).
 
 Deletes repeat the `where` condition, so a row that no longer matches is kept. A row
 that is edited between read and delete but still matches is deleted, and the archive
