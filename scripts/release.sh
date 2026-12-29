@@ -16,7 +16,8 @@ usage='usage: scripts/release.sh COMMAND TAG
   check-public
             check that anyone can pull the image and the chart
   publish   create the GitHub release from the files in dist
-  latest    point the image tag "latest" at TAG if it is the highest stable one'
+  latest    point the image tag "latest" at TAG if no higher stable version is
+            released'
 
 registry=${REGISTRY:-ghcr.io/tupora}
 image=$registry/tp-archiver
@@ -40,12 +41,15 @@ check_tag() {
 
 stable() { [[ $tag != *-* ]]; }
 
-# is_latest succeeds if TAG is the highest stable version. It asks the remote,
-# because an older release may be run again after a newer one.
+# is_latest succeeds if TAG is stable and no higher stable version is released. An
+# older release may be run again after a newer one. Pushed tags do not count: the
+# release of a higher tag may have failed, and then "latest" would not move.
 is_latest() {
-  local refs
-  refs=$(git ls-remote --tags --refs origin 'v*') || fail "cannot list the tags of origin"
-  [[ $(grep -oE 'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$refs" | sort -V | tail -n 1) == "refs/tags/$tag" ]]
+  local released
+  released=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' \
+    --jq '.[] | select((.draft or .prerelease) | not) | .tag_name') ||
+    fail "cannot list the releases, which show whether $tag is the latest. Run the failed job again."
+  [[ $(grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' <<<"$tag"$'\n'"$released" | sort -V | tail -n 1) == "$tag" ]]
 }
 
 check() {
@@ -177,7 +181,7 @@ publish() {
 
 latest() {
   if ! is_latest; then
-    echo "$tag is not the highest stable version: \"latest\" stays as it is"
+    echo "$tag is a pre-release or a higher version is released: \"latest\" stays as it is"
     return
   fi
   docker buildx imagetools create --tag "$image:latest" "$image:$version"

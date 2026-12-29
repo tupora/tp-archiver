@@ -148,17 +148,41 @@ func TestTagIsOnMain(t *testing.T) {
 func TestLatestIsHighestStable(t *testing.T) {
 	r := newRepo(t)
 	r.fake("docker", "")
-	r.tag("v0.9.0", "v0.10.0", "v0.11.0-rc.1", "vNext", "v9")
-	for tag, want := range map[string]bool{"v0.9.0": false, "v0.10.0": true, "v0.11.0-rc.1": false} {
-		out, ok, calls := r.run("latest", tag)
-		if moved := strings.Contains(calls, "--tag registry.example/x/tp-archiver:latest"); !ok || moved != want {
-			t.Errorf("%s: succeeded %v, moved latest %v, want %v:\n%s", tag, ok, moved, want, out)
+	// The releases of these tags failed, so they must not hold back a lower version.
+	r.tag("v0.12.0", "v2026.01.02")
+	const moves = "--tag registry.example/x/tp-archiver:latest"
+	for _, tc := range []struct {
+		tag, releases string
+		want          bool
+	}{
+		{"v0.1.0", "", true},
+		{"v0.9.0", "v0.10.0 v0.9.0", false},
+		{"v0.10.0", "v0.10.0 v0.9.0 vNext v9", true},
+		{"v0.11.0", "v0.10.0 v0.9.0", true},
+		{"v0.11.0-rc.1", "v0.10.0", false},
+	} {
+		r.fake("gh", listReleases(tc.releases))
+		out, ok, calls := r.run("latest", tc.tag)
+		if moved := strings.Contains(calls, moves); !ok || moved != tc.want {
+			t.Errorf("%s after %q: succeeded %v, moved latest %v, want %v:\n%s", tc.tag, tc.releases, ok, moved, tc.want, out)
 		}
 	}
-	r.git("remote", "set-url", "origin", filepath.Join(r.dir, "missing"))
-	if out, ok, calls := r.run("latest", "v0.10.0"); ok || calls != "" {
-		t.Errorf("latest did not fail without the list of tags:\n%s%s", out, calls)
+	r.fake("gh", "echo 'HTTP 502' >&2; exit 1")
+	if out, ok, calls := r.run("latest", "v0.10.0"); ok || strings.Contains(calls, moves) {
+		t.Errorf("latest did not fail without the list of releases:\n%s%s", out, calls)
 	}
+}
+
+// listReleases is a body for the stand-in of gh. It gives the list of releases to
+// the filter in the last argument, as gh does. The list also holds a draft and a
+// pre-release with higher versions, which do not count.
+func listReleases(tags string) string {
+	list := `{"tag_name":"v99.0.0","draft":true,"prerelease":false},{"tag_name":"v98.0.0","draft":false,"prerelease":true}`
+	for _, tag := range strings.Fields(tags) {
+		list += `,{"tag_name":"` + tag + `","draft":false,"prerelease":false}`
+	}
+	return `if [ "$1" = api ]; then jq -r "${@: -1}" <<<'[` + list + `]'; exit; fi
+`
 }
 
 // TestPushOnce checks that a version is pushed only if it is certain that nobody
@@ -217,7 +241,7 @@ func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
 		name, tag, answer string
 		ok                bool
-		calls             []string // after the first one, in this order
+		calls             []string // after those that only ask, in this order
 	}{
 		{"new", "v0.2.0", "echo 'release not found' >&2; exit 1", true,
 			[]string{create, upload, upload, announce + " v0.2.0 --draft=false --prerelease=false --latest=true"}},
@@ -236,9 +260,14 @@ func TestPublish(t *testing.T) {
 			r.tag("v0.1.0", "v0.2.0", "v0.3.0-rc.1")
 			r.write(filepath.Join(r.dir, "dist", "a.tar.gz"), "a")
 			r.write(filepath.Join(r.dir, "dist", "checksums.txt"), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  a.tar.gz\n")
-			r.fake("gh", `if [ "$2" = view ]; then `+tc.answer+`; fi`)
+			r.fake("gh", listReleases("v0.2.0")+`if [ "$2" = view ]; then `+tc.answer+`; fi`)
 			out, ok, log := r.run("publish", tc.tag)
-			calls := strings.Split(strings.TrimSpace(log), "\n")[1:]
+			var calls []string
+			for _, call := range strings.Split(strings.TrimSpace(log), "\n") {
+				if !strings.HasPrefix(call, "gh api ") && !strings.HasPrefix(call, "gh release view ") {
+					calls = append(calls, call)
+				}
+			}
 			if ok != tc.ok || len(calls) != len(tc.calls) {
 				t.Fatalf("succeeded %v, want %v and the calls %q:\n%s%s", ok, tc.ok, tc.calls, out, log)
 			}
@@ -255,7 +284,7 @@ func TestPublish(t *testing.T) {
 		r.write(filepath.Join(r.dir, "dist", "a.tar.gz"), "b")
 		r.write(filepath.Join(r.dir, "dist", "checksums.txt"), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb  a.tar.gz\n")
 		r.fake("gh", "")
-		if out, ok, calls := r.run("publish", "v0.1.0"); ok || calls != "" {
+		if out, ok, calls := r.run("publish", "v0.1.0"); ok || strings.Contains(calls, "upload") || strings.Contains(calls, "edit") {
 			t.Errorf("a file that does not match its checksum was not refused:\n%s%s", out, calls)
 		}
 	})

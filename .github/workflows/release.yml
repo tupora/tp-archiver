@@ -131,3 +131,5 @@ jobs:
         env:
           TOKEN: ${{ github.token }}
       - run: scripts/release.sh latest "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}

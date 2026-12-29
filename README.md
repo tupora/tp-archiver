@@ -30,7 +30,7 @@ same version. If that page is still empty, there is no release yet: use Go, or
   ```
 
 - **Container image**, for amd64 and arm64: `ghcr.io/tupora/tp-archiver:0.1.0`. The tag
-  `latest` is the highest version that is not a pre-release.
+  `latest` is the highest released version that is not a pre-release.
 - **Helm chart**, which runs the image of the same version:
 
   ```bash
