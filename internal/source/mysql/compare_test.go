@@ -47,6 +47,7 @@ type compareStrategy struct {
 	// Jobs splits tp-archiver's work like pt-archiver's: that many commands run
 	// at once, each with its own date range. Zero means one.
 	Jobs int
+	Tool string // diagnostic: another build of tp-archiver
 }
 
 // The manual says that --bulk-delete implies --commit-each. Without the
@@ -60,6 +61,20 @@ var (
 )
 
 var compareStrategies = map[string][]compareStrategy{
+	"purge": {
+		{Name: "date index, 1 worker, old", ByDate: true, Workers: 1, Tool: "tp-archiver-old"},
+		{Name: "date index, 1 worker, d336f29", ByDate: true, Workers: 1, Tool: "tp-archiver-head"},
+		{Name: "date index, 1 worker, new", ByDate: true, Workers: 1},
+		{Name: "date index, 4 workers, d336f29", ByDate: true, Workers: 4, Tool: "tp-archiver-head"},
+		{Name: "date index, 4 workers, new", ByDate: true, Workers: 4},
+		{Name: "default options, d336f29", Workers: 1, Tool: "tp-archiver-head"},
+		{Name: "default options, new", Workers: 1},
+		{Name: "default options, 4 workers, d336f29", Workers: 4, Tool: "tp-archiver-head"},
+		{Name: "default options, 4 workers, new", Workers: 4},
+	},
+}
+
+var _ = map[string][]compareStrategy{
 	"purge": {
 		{Name: "pt-archiver, default options", PT: []string{}, Workers: 1},
 		{Name: "pt-archiver, 1000 rows per commit", PT: ptRows, Workers: 1},
@@ -157,12 +172,22 @@ func TestComparePtArchiver(t *testing.T) {
 				// Start each repetition with a different strategy, and go through
 				// them backwards every other time, so that neither drift on the
 				// machine nor the setup before it favours one of them.
+				// Diagnostic: the table alternates between two layouts from run to
+				// run. With an odd number of strategies and the same order backwards
+				// every other time, each one gets both layouts equally often.
 				strategies := selectStrategies(kind, only)
+				if n := len(strategies); n > 0 {
+					if n%2 == 0 {
+						c.Fatal("use an odd number of strategies")
+					}
+					first := (rep - 1) / 2 * 2 % n
+					strategies = append(strategies[first:], strategies[:first]...)
+				}
 				if rep%2 == 0 {
 					slices.Reverse(strategies)
 				}
-				for i := range strategies {
-					c.run(kind, sc, strategies[(i+rep-1)%len(strategies)], rep)
+				for _, st := range strategies {
+					c.run(kind, sc, st, rep)
 				}
 			}
 		}
@@ -198,7 +223,7 @@ func watchMemory() func() float64 {
 			for _, dir := range dirs {
 				// A process may end at any time, so errors are not a problem.
 				if status, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
-					if name, mb := peakMemory(string(status)); name == "tp-archiver" || name == "pt-archiver" {
+					if name, mb := peakMemory(string(status)); strings.HasPrefix(name, "tp-archiver") || name == "pt-archiver" {
 						peaks[dir] = max(peaks[dir], mb) // one that is exiting reports none
 					}
 				}
@@ -256,7 +281,7 @@ func (c *comparison) commands(kind string, sc benchScenario, st compareStrategy,
 	var all [][]string
 	if st.PT == nil {
 		for i := range max(1, st.Jobs) {
-			all = append(all, []string{"tp-archiver", "run", "-config", configPath(dir, i)})
+			all = append(all, []string{cmp.Or(st.Tool, "tp-archiver"), "run", "-config", configPath(dir, i)})
 		}
 		return all
 	}
