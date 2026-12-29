@@ -18,7 +18,7 @@ const farApart = 100
 // make the server load many pages twice.
 const minLoadPool = 256 << 20
 
-// loadWait is how long loading may go on after the delete is done.
+// loadWait is how long loading may go on after the delete of a chunk is done.
 const loadWait = time.Second
 
 // canLoadRows reports whether the server has enough memory to load rows ahead.

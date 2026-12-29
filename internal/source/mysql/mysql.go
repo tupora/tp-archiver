@@ -598,14 +598,18 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 	if len(c.Keys) == 0 {
 		return 0, nil
 	}
+	stop := func() {}
 	if s.loadAhead && spreadOut(c.Keys) {
-		stop := s.startLoading(ctx, c.Keys)
+		stop = s.startLoading(ctx, c.Keys)
 		defer stop()
 	}
 	q := s.deleteQuery(len(c.Keys))
 	for attempt := 1; ; attempt++ {
 		res, err := s.db.ExecContext(ctx, q, c.Keys...)
 		if err == nil {
+			// The delete has given its connection back, so the load may be using
+			// it by now. RowsAffected would then wait for that without a limit.
+			stop()
 			return res.RowsAffected()
 		}
 		var myErr *mysql.MySQLError

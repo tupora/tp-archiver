@@ -172,11 +172,11 @@ memory for the pages that the job touches. They read only the key and `order_by`
 the deletes load the rows. If `where` also uses a column outside that index, reading has to
 load rows too, and `readers` may help; this was not measured.
 
-With one worker, a second connection helps to load rows that are spread out, if the key is an
+With one worker, an extra connection helps to load rows that are spread out, if the key is an
 integer primary key and MySQL's buffer pool has at least 256 MB. It only reads, but it does add
-some load during the deletes. If MySQL limits how many connections the user may have, leave room
-for this one. Otherwise the job can fail for lack of a connection, though it never deletes wrong
-rows. Purging that table took:
+some load during the deletes. If MySQL limits how many connections the user may have, allow three
+for such a job: one reads, one deletes and one loads rows. Each further reader needs one more.
+With too few, the job can fail, but it never deletes wrong rows. Purging that table took:
 
 | Matching rows | MySQL memory | Default key walk, 1 worker | `order_by`, 1 worker | `order_by`, 4 workers |
 |---|---|---|---|---|
