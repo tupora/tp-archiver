@@ -8,9 +8,31 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tupora/tp-archiver/internal/config"
 	"github.com/tupora/tp-archiver/internal/core"
 	"github.com/tupora/tp-archiver/internal/sink/local"
 )
+
+// Only a purge with order_by reads just the keys, and only with one worker does
+// it load rows ahead of the deletes.
+func TestMySQLConfig(t *testing.T) {
+	for _, tc := range []struct {
+		mode, orderBy string
+		workers       int
+		keys, load    bool
+	}{
+		{"purge", "at", 1, true, true},
+		{"purge", "at", 2, true, false},
+		{"purge", "", 1, false, false},
+		{"archive", "at", 1, false, false},
+		{"copy", "", 1, false, false},
+	} {
+		c := mysqlConfig(config.Job{Mode: tc.mode, Workers: tc.workers, Source: config.Source{OrderBy: tc.orderBy}}, "", "")
+		if c.KeysOnly != tc.keys || c.LoadRows != tc.load {
+			t.Errorf("%+v: got KeysOnly %v and LoadRows %v", tc, c.KeysOnly, c.LoadRows)
+		}
+	}
+}
 
 func TestCLI(t *testing.T) {
 	dir := t.TempDir()

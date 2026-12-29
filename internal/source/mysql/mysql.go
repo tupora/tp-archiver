@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -45,6 +46,10 @@ type Config struct {
 	// KeysOnly reads only the columns that rows are walked by, which is enough
 	// to delete them.
 	KeysOnly bool
+	// LoadRows makes DeleteChunk use a second connection to load rows that are
+	// spread over the table ahead of the delete. It is meant for KeysOnly,
+	// because otherwise reading the chunk has loaded them.
+	LoadRows bool
 	// MaxChunkBytes ends a chunk early when its values take about this much
 	// memory. A chunk always has at least one row. Zero disables.
 	MaxChunkBytes int
@@ -485,6 +490,11 @@ func convert(v any, kind core.Kind) (any, error) {
 func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) {
 	if len(c.Keys) == 0 {
 		return 0, nil
+	}
+	if s.cfg.LoadRows && spreadOut(c.Keys) {
+		var load sync.WaitGroup
+		load.Go(func() { s.loadRows(ctx, c.Keys) })
+		defer load.Wait()
 	}
 	q := s.deleteQuery(len(c.Keys))
 	for attempt := 1; ; attempt++ {
