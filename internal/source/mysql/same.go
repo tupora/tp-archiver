@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"regexp"
 	"strings"
 )
 
@@ -81,7 +82,51 @@ func sameNode(a, b any) bool {
 		// The server writes no larger exponents than those of a DOUBLE.
 		p, okP := new(big.Rat).SetString(x.String())
 		q, okQ := new(big.Rat).SetString(y.String())
-		return okP && okQ && p.Cmp(q) == 0
+		return okP && okQ && p.Cmp(q) == 0 && (p.Sign() != 0 || negative(x) == negative(y))
 	}
 	return a == b
+}
+
+// negative also tells -0 from 0, which a Rat does not.
+func negative(n json.Number) bool { return strings.HasPrefix(n.String(), "-") }
+
+// jsonTokenRE finds the texts and the numbers in JSON.
+var jsonTokenRE = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|[-0-9][-+.0-9eE]*`)
+
+// signedZeros writes every -0 in a JSON text as -0.0. MySQL 5.7 returns the
+// first for the DOUBLE -0.0, but reads it as the integer 0.
+func signedZeros(text string) string {
+	if !strings.Contains(text, "-0") {
+		return text
+	}
+	return jsonTokenRE.ReplaceAllStringFunc(text, func(token string) string {
+		if token == "-0" {
+			return "-0.0"
+		}
+		return token
+	})
+}
+
+// changesMeaning reports whether a column can return the archived text or number
+// and still have another value. Comparing cannot find that, so such a change of
+// the type is refused.
+//
+//   - FLOAT and DOUBLE: 0.1 is not the same number in both.
+//   - JSON: other texts are rewritten, and repeated keys are lost.
+//   - TIMESTAMP is a moment. What it reads as depends on the time zone, which is
+//     not so for a DATETIME or a text.
+func changesMeaning(archived, now string) bool {
+	from, to := baseType(archived), baseType(now)
+	if archived == "" || now == "" || from == to {
+		return false
+	}
+	return to == "float" || to == "double" || to == "json" || to == "timestamp" || from == "timestamp"
+}
+
+// baseType returns a type without its size and options.
+func baseType(sqlType string) string {
+	if i := strings.IndexAny(sqlType, "( "); i >= 0 {
+		return sqlType[:i]
+	}
+	return sqlType
 }

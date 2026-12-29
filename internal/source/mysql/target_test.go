@@ -36,10 +36,54 @@ func TestSame(t *testing.T) {
 		{`[1, 2]`, `[2, 1]`, "json", false},
 		{`[1, 2]`, `[1]`, "json", false},
 		{`"a"`, `"b"`, "json", false},
+		{`[-0]`, `[0]`, "json", false},
+		{`[-0.0]`, `[0.0]`, "json", false},
+		{`[-0]`, `[-0.0]`, "json", true},
+		{`[0.0]`, `[0]`, "json", true},
 		{`1`, `1 1`, "json", false},
 	} {
 		if got := same(tc.a, tc.b, tc.sqlType); got != tc.want {
 			t.Errorf("same(%v, %v, %s) = %v", tc.a, tc.b, tc.sqlType, got)
+		}
+	}
+}
+
+func TestSignedZeros(t *testing.T) {
+	for text, want := range map[string]string{
+		`-0`:                       `-0.0`,
+		`[-0, 1, -0]`:              `[-0.0, 1, -0.0]`,
+		`{"a": -0}`:                `{"a": -0.0}`,
+		`[-0.0, -0.5, -0.01, -10]`: `[-0.0, -0.5, -0.01, -10]`,
+		`[1e-05, 1e-0, 0, 10-0]`:   `[1e-05, 1e-0, 0, 10-0]`,
+		`{"-0": "-0", "\\": -0}`:   `{"-0": "-0", "\\": -0.0}`,
+		`["a\", -0, ", -0]`:        `["a\", -0, ", -0.0]`,
+	} {
+		if got := signedZeros(text); got != want {
+			t.Errorf("%s became %s", text, got)
+		}
+	}
+}
+
+func TestChangesMeaning(t *testing.T) {
+	for _, tc := range []struct {
+		archived, now string
+		want          bool
+	}{
+		{"double", "float", true},
+		{"float", "double", true},
+		{"float(10,2)", "float", false},
+		{"float unsigned", "float", false},
+		{"", "float", false}, // an older version did not record the type
+		{"text", "json", true},
+		{"json", "longtext", false}, // MariaDB has no other type for it
+		{"timestamp", "datetime", true},
+		{"datetime(6)", "timestamp(6)", true},
+		{"timestamp", "timestamp(6)", false},
+		{"int(11)", "int", false}, // the same type in MySQL 5.7 and 8.4
+		{"int", "bigint unsigned", false},
+	} {
+		if got := changesMeaning(tc.archived, tc.now); got != tc.want {
+			t.Errorf("%q to %q: got %v", tc.archived, tc.now, got)
 		}
 	}
 }

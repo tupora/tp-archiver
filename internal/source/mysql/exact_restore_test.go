@@ -423,7 +423,8 @@ func TestExactRestoreRefused(t *testing.T) {
 		{"binary to text", alter + "MODIFY b VARCHAR(20)", `column "b" of table`},
 		{"fewer decimals", alter + "MODIFY d DECIMAL(10,1)", `column "d" (decimal(10,1))`},
 		{"more decimals", alter + "MODIFY d DECIMAL(10,3)", `column "d" (decimal(10,3))`},
-		{"DOUBLE to FLOAT", alter + "MODIFY f FLOAT", `column "f" (float)`},
+		{"DOUBLE to FLOAT", alter + "MODIFY f FLOAT", `column "f" (float) of table "tp_test_exact" was double`},
+		{"DATETIME to TIMESTAMP", alter + "MODIFY t TIMESTAMP(6) NULL", `column "t" (timestamp(6)) of table "tp_test_exact" was datetime(6)`},
 		{"no fractions of seconds", alter + "MODIFY t DATETIME", `column "t" (datetime)`},
 		{"DATETIME to DATE", alter + "MODIFY t DATE", `column "t" (date)`},
 		{"not a member", alter + "MODIFY e ENUM('x','y')", "Data truncated"},
@@ -484,6 +485,106 @@ func TestExactRestoreSimilarKeys(t *testing.T) {
 	rt.exec("ALTER TABLE tp_test_exact MODIFY id VARCHAR(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
 	rt.exec("INSERT INTO tp_test_exact VALUES ('A')")
 	rt.fails(`has a row with key "A"`)
+}
+
+// TestExactRestoreRenamedKey archives a key twice, spelled in two ways that the
+// table takes for the same. It cannot hold both, but another table can.
+func TestExactRestoreRenamedKey(t *testing.T) {
+	const columns = "id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_%s PRIMARY KEY, v INT"
+	rt := newRestoreTest(t, fmt.Sprintf(columns, "general_ci"))
+	rt.exec("INSERT INTO tp_test_exact VALUES ('abc', 1), ('q', 1)")
+	rt.archive()
+	rt.exec("INSERT INTO tp_test_exact VALUES ('ABC', 2)")
+	rt.archive()
+	if _, err := rt.restore(); err == nil || !strings.Contains(err.Error(), "restore into another table") || !strings.Contains(err.Error(), "utf8mb4_bin") {
+		t.Fatalf("got the error %v", err)
+	}
+	rt.exec("DROP TABLE IF EXISTS tp_test_other")
+	rt.exec("CREATE TABLE tp_test_other (" + fmt.Sprintf(columns, "bin") + ")")
+	defer rt.exec("DROP TABLE tp_test_other")
+	if res, err := rt.restoreWith(rt.dsn, "tp_test_other", false); err != nil || res.Inserted != 3 {
+		t.Fatalf("%+v, %v", res, err)
+	}
+}
+
+// TestExactRestoreChangedType has values that a column of another type returns
+// as they were archived, although it stores something else.
+func TestExactRestoreChangedType(t *testing.T) {
+	for _, tc := range []struct{ from, value, to string }{
+		{"DOUBLE", "0.1", "FLOAT"},
+		{"FLOAT", "0.1", "DOUBLE"},
+		{"TEXT", `'{"b":1.10,  "a":1,"b":2.50}'`, "JSON"},
+		{"TIMESTAMP NULL", "'2024-01-01'", "DATETIME"},
+	} {
+		for _, enc := range encoders[:2] {
+			t.Run(tc.from+" to "+tc.to+enc.Ext(), func(t *testing.T) {
+				rt := newRestoreTest(t, "id INT PRIMARY KEY, v "+tc.from)
+				rt.enc = enc
+				rt.exec("INSERT INTO tp_test_exact VALUES (1, " + tc.value + ")")
+				rt.archive()
+				rt.exec("ALTER TABLE tp_test_exact MODIFY v " + tc.to)
+				var isJSON bool
+				if err := rt.db.QueryRow("SELECT VERSION() NOT LIKE '%MariaDB%'").Scan(&isJSON); err != nil {
+					t.Fatal(err)
+				}
+				if tc.to == "JSON" && !isJSON {
+					t.Skip("MariaDB stores the text itself")
+				}
+				rt.fails("when the rows were archived")
+				if _, err := rt.restoreWith(rt.dsn, "tp_test_exact", true); err == nil {
+					t.Error("a dry run does not find it")
+				}
+			})
+		}
+	}
+}
+
+// TestExactRestoreJSONZero has a DOUBLE of -0.0 inside JSON. MySQL 5.7 returns it
+// as -0, which it reads as an integer without a sign.
+func TestExactRestoreJSONZero(t *testing.T) {
+	rt := newRestoreTest(t, "id INT PRIMARY KEY, v JSON")
+	rt.exec(`INSERT INTO tp_test_exact VALUES (1, '[-0.0, 1, "-0"]')`)
+	rt.keep()
+	rt.archive()
+	if res, err := rt.restore(); err != nil || res.Inserted != 1 {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	rt.matchesKept("tp_test_exact")
+}
+
+// TestExactRestoreFloatLimits has the largest values of FLOAT(M,D), which are
+// stored as slightly more than the server accepts.
+func TestExactRestoreFloatLimits(t *testing.T) {
+	var columns, limits, lowest []string
+	for digits := 1; digits <= 24; digits++ {
+		for _, typ := range []string{"FLOAT", "DOUBLE"} {
+			decimals := digits % 5
+			columns = append(columns, fmt.Sprintf("%s%d %s(%d,%d)", typ[:1], digits, typ, digits, decimals))
+			limit := strings.Repeat("9", digits-decimals) + "." + strings.Repeat("9", decimals)
+			if decimals == digits {
+				limit = "0" + limit
+			}
+			limits, lowest = append(limits, limit), append(lowest, "-"+limit)
+		}
+	}
+	rt := newRestoreTest(t, "id INT PRIMARY KEY, "+strings.Join(columns, ", "))
+	rt.exec("INSERT INTO tp_test_exact VALUES (1, " + strings.Join(limits, ",") + "), (2, " + strings.Join(lowest, ",") + ")")
+	rt.keep()
+	rt.archive()
+	if res, err := rt.restore(); err != nil || res.Inserted != 2 {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	rt.matchesKept("tp_test_exact")
+
+	// A value above the limit must not become the limit.
+	rt.exec("DROP TABLE tp_test_exact")
+	rt.exec("CREATE TABLE tp_test_exact (id INT PRIMARY KEY, v FLOAT)")
+	rt.exec("INSERT INTO tp_test_exact VALUES (3, 123456)")
+	rt.archive()
+	rt.exec("ALTER TABLE tp_test_exact MODIFY v FLOAT(5,2)")
+	if _, err := rt.restore(); err == nil || !strings.Contains(err.Error(), `column "v" (float(5,2))`) || rt.count("tp_test_exact") != 0 {
+		t.Errorf("got the error %v", err)
+	}
 }
 
 func TestExactRestoreForeignKeys(t *testing.T) {

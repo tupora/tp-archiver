@@ -356,7 +356,19 @@ func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (
 			return nil, 0, fmt.Errorf("read %d columns of a table that has %d, so the rows cannot be archived safely; were its columns changed just now?",
 				len(chunk.Columns), len(s.columns))
 		}
+		if err == nil {
+			s.setTypes(chunk)
+		}
 		return chunk, size, err
+	}
+}
+
+// setTypes adds the types of the table's columns to those of a chunk.
+func (s *Source) setTypes(chunk *core.Chunk) {
+	for i, col := range chunk.Columns {
+		if c, found := find(s.columns, col.Name); found {
+			chunk.Columns[i].Type = c.sqlType
+		}
 	}
 }
 

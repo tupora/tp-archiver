@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -228,6 +229,10 @@ func (t *Target) plan(ctx context.Context, c *core.Chunk) (*plan, error) {
 		if t.periods[col.name] {
 			continue
 		}
+		if archived := c.Columns[from].Type; changesMeaning(archived, col.sqlType) {
+			return nil, fmt.Errorf("column %q (%s) of table %q was %s when the rows were archived, so the values would not be the same; "+
+				"restore into a table where the column has that type", col.name, col.sqlType, t.s.cfg.Table, archived)
+		}
 		if !col.generated {
 			p.insert = append(p.insert, [2]int{i, from})
 		}
@@ -437,8 +442,9 @@ func (t *Target) existing(ctx context.Context, db querier, keys []any) (map[stri
 		if !asked[id] {
 			// A collation can take two texts for the same key. The row in the
 			// table may then be another one than the archived row.
-			return nil, fmt.Errorf("the table has a row with key %q, which it takes for the same as a different key in the archive; "+
-				"restore into a table where column %q has the same type and collation as the archived one", id, t.s.cfg.Key)
+			return nil, fmt.Errorf("the table has a row with key %q, which its collation takes for the same as a different key in the archive; "+
+				"restore into another table where the collation of column %q tells them apart, such as utf8mb4_bin, and copy the rows that you want from there",
+				id, t.s.cfg.Key)
 		}
 		found[id] = true
 	}
@@ -480,19 +486,45 @@ func (t *Target) insert(ctx context.Context, tx *sql.Tx, p *plan) error {
 	return t.compare(ctx, tx, p)
 }
 
-// argument returns what is sent for a value of a column.
+// argument returns what is sent for a value of a column. It can be another
+// spelling than the archive's, if the server would store something else for that.
 func (t *Target) argument(v any, column int) any {
-	x, ok := v.(float64)
-	if !ok || !strings.HasPrefix(t.s.columns[column].sqlType, "float") {
-		return v
+	sqlType := t.s.columns[column].sqlType
+	switch x := v.(type) {
+	case string:
+		if sqlType == "json" {
+			return signedZeros(x)
+		}
+	case float64:
+		if strings.HasPrefix(sqlType, "float") {
+			// The archive has the shortest number that stands for the FLOAT. The
+			// FLOAT itself is sent, so that the server has nothing to round.
+			f, err := strconv.ParseFloat(strconv.FormatFloat(x, 'g', -1, 64), 32)
+			if err != nil {
+				return v // too large, for the server to report
+			}
+			x = f
+		}
+		// The largest values of a FLOAT(M,D) can be stored as slightly more than
+		// its limit. The server accepts only the limit, and rounds it to them. If
+		// the value was not one of those, comparing it later finds that.
+		if limit := floatLimit(sqlType); limit > 0 && math.Abs(x) > limit {
+			return math.Copysign(limit, x)
+		}
+		return x
 	}
-	// The archive has the shortest number that stands for the FLOAT. The FLOAT
-	// itself is sent, so that the server has nothing to round.
-	f, err := strconv.ParseFloat(strconv.FormatFloat(x, 'g', -1, 64), 32)
-	if err != nil {
-		return v // too large, for the server to report
+	return v
+}
+
+// floatLimit returns the largest number that a FLOAT(M,D) or DOUBLE(M,D) accepts,
+// computed in the same way as in the server. It is zero for other types.
+func floatLimit(sqlType string) float64 {
+	_, size, _ := strings.Cut(sqlType, "(")
+	var digits, decimals int
+	if n, _ := fmt.Sscanf(size, "%d,%d)", &digits, &decimals); n != 2 {
+		return 0
 	}
-	return f
+	return math.Pow10(digits-decimals) - 1/math.Pow10(decimals)
 }
 
 // compare returns an error unless the table now has exactly these rows.
