@@ -1,12 +1,15 @@
 // Package core defines the engine-agnostic archiving contracts and the runner
 // that drives them. Database engines implement Source, storage backends
-// implement Sink, and file formats implement Encoder.
+// implement Sink, and file formats implement Encoder. For the way back, engines
+// implement Target and formats implement Decoder.
 package core
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"time"
 )
 
@@ -37,10 +40,39 @@ const (
 	KindBytes              // []byte
 )
 
+// kindNames are how manifests spell the kinds.
+var kindNames = []string{KindString: "string", KindInt: "int", KindUint: "uint", KindFloat: "float", KindBytes: "bytes"}
+
+// String returns the name of the kind.
+func (k Kind) String() string {
+	if k < 0 || int(k) >= len(kindNames) {
+		return fmt.Sprintf("Kind(%d)", int(k))
+	}
+	return kindNames[k]
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (k Kind) MarshalText() ([]byte, error) {
+	if k < 0 || int(k) >= len(kindNames) {
+		return nil, fmt.Errorf("unknown kind %d", int(k))
+	}
+	return []byte(kindNames[k]), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (k *Kind) UnmarshalText(text []byte) error {
+	i := slices.Index(kindNames, string(text))
+	if i < 0 {
+		return fmt.Errorf("unknown kind of column %q", text)
+	}
+	*k = Kind(i)
+	return nil
+}
+
 // Column is one column of a chunk.
 type Column struct {
-	Name string
-	Kind Kind
+	Name string `json:"name"`
+	Kind Kind   `json:"kind"`
 }
 
 // Chunk is one batch of rows read from a source.
@@ -114,4 +146,31 @@ type Encoder interface {
 	// Ext is the file extension, including the leading dot.
 	Ext() string
 	Encode(c *Chunk) ([]byte, error)
+}
+
+// Decoder reads the files that an Encoder wrote.
+type Decoder interface {
+	// Ext is the extension of the files, including the leading dot.
+	Ext() string
+	// Decode returns the columns and rows of a file, and leaves the other
+	// fields of the chunk empty. Formats that do not store the kinds of the
+	// columns take them from columns, and must refuse a column that is not
+	// among them. The chunk must not refer to data.
+	Decode(data []byte, columns []Column) (*Chunk, error)
+}
+
+// Target is a database table that archived rows are put back into.
+type Target interface {
+	// Columns returns the columns of the table.
+	Columns() []Column
+	// CountExisting returns how many rows of the chunk have a key that is
+	// already in the table. It changes nothing, but reports the same problems
+	// with the chunk's columns as InsertChunk.
+	CountExisting(ctx context.Context, c *Chunk) (int64, error)
+	// InsertChunk inserts the rows whose keys are not in the table yet, leaves
+	// the others alone, and returns how many it inserted. After an error,
+	// either all of them or none are in the table. A row that the table cannot
+	// hold unchanged is an error.
+	InsertChunk(ctx context.Context, c *Chunk) (int64, error)
+	Close() error
 }

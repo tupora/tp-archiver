@@ -145,9 +145,12 @@ func detail(r Row) string {
 		return bold.Render(r.Job) + "\nCould not read state: " + r.Err.Error() + "\n"
 	}
 	s := r.State
-	out := fmt.Sprintf("%s\nStarted   %s\nUpdated   %s\nChunks    %d\nDeleted   %d\nCursor    %v\n",
-		bold.Render(r.Job), s.StartedAt.Local().Format(time.DateTime), s.UpdatedAt.Local().Format(time.DateTime),
-		s.NextSeq, s.Deleted, s.Cursor)
+	out := fmt.Sprintf("%s\nStarted   %s\nUpdated   %s\n",
+		bold.Render(r.Job), s.StartedAt.Local().Format(time.DateTime), s.UpdatedAt.Local().Format(time.DateTime))
+	if r.Mode != string(core.ModePurge) { // which writes no chunks
+		out += fmt.Sprintf("Chunks    %d\n", s.NextSeq)
+	}
+	out += fmt.Sprintf("Deleted   %d\nCursor    %v\n", s.Deleted, s.Cursor)
 	if s.LastError != "" {
 		out += "Error     " + s.LastError + "\n"
 	}
