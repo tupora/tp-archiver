@@ -16,7 +16,8 @@ type VerifyResult struct {
 	// Unfinished is how many sequence numbers were left out, because no rows
 	// were deleted after writing them.
 	Unfinished int
-	// Problems is how many chunks are missing, damaged or could not be read.
+	// Problems is how many chunks are missing, damaged or could not be read. A
+	// state.json that lacks chunks is one more.
 	Problems int
 }
 
@@ -76,12 +77,22 @@ func Verify(ctx context.Context, sink Sink, job string, r Range, log *slog.Logge
 			return res, fmt.Errorf("gave up after %d read errors in a row; chunks %d to %d were not checked: %w", readErrors, seq+1, last, err)
 		}
 	}
-	if last == a.st.NextSeq-1 && a.more(ctx) {
-		log.Warn("there is a chunk after the last one in state.json, which was not checked; either a run died while writing it, "+
-			"and deleted none of its rows, or state.json was deleted or replaced", "job", job, "seq", a.st.NextSeq)
-	}
 	if unexplained > 0 && unexplained == res.Problems && last-first == a.st.NextSeq-1 {
 		a.explain(listed, unexplained, log)
+	}
+	if r.To != -1 {
+		return res, nil
+	}
+	n, err := a.later(ctx)
+	var d *damage
+	switch {
+	case errors.As(err, &d):
+		log.Error("the archive has more chunks than the state", "job", job, "error", err)
+		res.Problems++
+	case err != nil:
+		return res, err
+	case n > 0:
+		a.warnLater(n, log.With("job", job))
 	}
 	return res, nil
 }

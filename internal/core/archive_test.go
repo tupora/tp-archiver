@@ -397,14 +397,166 @@ func TestNoState(t *testing.T) {
 // overwritten. The files after the last one are the trace of that.
 func TestReplacedStateIsNoticed(t *testing.T) {
 	sink, dir := newArchive(t, 50)
-	if err := os.Remove(filepath.Join(dir, "state.json")); err != nil {
+	state := filepath.Join(dir, "state.json")
+	if err := os.Remove(state); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runner(newMemSource(20), sink, core.ModeArchive).Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if res, log, err := verify(t, sink, core.All); err != nil || res.Chunks != 2 || !strings.Contains(log, "state.json was deleted or replaced") {
-		t.Errorf("%+v, %v\n%s", res, err, log)
+	staleState(t, sink, "does not know of chunk 2, which was written before the file was created")
+
+	// Older versions did not record when the file was created, so this can also
+	// be a run that died.
+	edit(t, state, func(m map[string]any) { delete(m, "created_at") })
+	unclearState(t, sink, 2, 3)
+}
+
+// staleState checks that verify and restore refuse an archive because of its
+// state, and that single chunks can still be restored.
+func staleState(t *testing.T, sink core.Sink, want string) {
+	t.Helper()
+	if res, log, err := verify(t, sink, core.All); err != nil || res.Problems != 1 || !strings.Contains(log, want) {
+		t.Errorf("verify: %+v, %v\n%s", res, err, log)
+	}
+	target := &memTarget{keys: map[int64]bool{}}
+	r := restorer(sink, target)
+	if _, err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), want) || len(target.keys) != 0 {
+		t.Errorf("restore: %v, %d rows inserted", err, len(target.keys))
+	}
+	r.Options.Range = core.Range{From: 0, To: 0}
+	if _, err := r.Run(context.Background()); err != nil || len(target.keys) != 10 {
+		t.Errorf("restore of chunk 0: %v, %d rows inserted", err, len(target.keys))
+	}
+}
+
+// unclearState checks that verify and restore go on, but warn.
+func unclearState(t *testing.T, sink core.Sink, known, later int) {
+	t.Helper()
+	want := fmt.Sprintf("chunks=%d after=%d", later, known-1)
+	res, log, err := verify(t, sink, core.All)
+	if err != nil || res.Problems != 0 || res.Chunks != known || !strings.Contains(log, want) {
+		t.Errorf("verify: %+v, %v, want %q\n%s", res, err, want, log)
+	}
+	var out bytes.Buffer
+	r := restorer(sink, &memTarget{keys: map[int64]bool{}})
+	r.Options.Logger = slog.New(slog.NewTextHandler(&out, nil))
+	if res, err := r.Run(context.Background()); err != nil || res.Chunks != known || !strings.Contains(out.String(), want) {
+		t.Errorf("restore: %+v, %v, want %q\n%s", res, err, want, out.String())
+	}
+}
+
+// startingSink returns another state the first time, as if a run started right
+// after that.
+type startingSink struct {
+	core.Sink
+	first []byte
+}
+
+func (s *startingSink) Get(ctx context.Context, name string, w io.Writer) error {
+	if first := s.first; first != nil && name == "job/state.json" {
+		s.first = nil
+		_, err := w.Write(first)
+		return err
+	}
+	return s.Sink.Get(ctx, name, w)
+}
+
+// An old copy of state.json does not know of the newest chunks, which can have
+// the only copy of their rows. The first numbers after the copy's last one are of
+// a failed run, so they have no manifests.
+func TestOldStateIsNoticed(t *testing.T) {
+	ctx := context.Background()
+	sink, dir := newArchive(t, 20)
+	state := filepath.Join(dir, "state.json")
+	old, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner(newMemSource(30), &flakySink{Sink: sink, failOn: 3}, core.ModeArchive).Run(ctx); err == nil {
+		t.Fatal("expected an error")
+	}
+	if st, err := runner(newMemSource(30), sink, core.ModeArchive).Run(ctx); err != nil || !slices.Equal(st.Unfinished, []int{2, 3}) {
+		t.Fatalf("%+v, %v", st, err)
+	}
+	if res, log, err := verify(t, sink, core.All); err != nil || res.Problems != 0 || res.Chunks != 5 {
+		t.Fatalf("%+v, %v\n%s", res, err, log)
+	}
+	if res, _, err := verify(t, &startingSink{sink, old}, core.All); err != nil || res.Problems != 0 {
+		t.Errorf("a run that starts during verify is not a problem: %+v, %v", res, err)
+	}
+
+	if err := os.WriteFile(state, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleState(t, sink, "does not know of chunk 4, which was written later")
+
+	// If the copy is of an active run, a run that died looks the same.
+	edit(t, state, func(m map[string]any) { m["status"] = core.StatusRunning })
+	unclearState(t, sink, 2, 3)
+
+	// Storage that cannot be read must not hide it.
+	denied := &deniedSink{Sink: sink, denied: "00000002.manifest"}
+	if _, _, err := verify(t, denied, core.All); err == nil || !strings.Contains(err.Error(), "look for chunks after the last one") {
+		t.Errorf("verify: %v", err)
+	}
+
+	// What the README says about repairing it.
+	edit(t, state, func(m map[string]any) {
+		m["next_seq"] = 7
+		m["status"] = core.StatusCompleted
+		delete(m, "unfinished_from")
+	})
+	if res, log, _ := verify(t, sink, core.All); res.Chunks != 5 || res.Problems != 2 || !strings.Contains(log, "00000002.manifest.json is missing. The number may be of a failed run") {
+		t.Errorf("repaired: %+v\n%s", res, log)
+	}
+}
+
+// Chunks of two tables must not be mixed, because their keys can be the same.
+func TestRestoreOneTable(t *testing.T) {
+	ctx := context.Background()
+	sink, dir := newSink(t)
+	for _, table := range []string{"", "a", "b"} {
+		r := runner(newMemSource(20), sink, core.ModeArchive)
+		r.Options.Table = table
+		if _, err := r.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		table  string
+		r      core.Range
+		chunks int
+		want   string
+	}{
+		{"", core.All, 0, `chunk 4 of "b", and chunk 3 of "a"; restore them one by one, the newer ones with -from 4 and the older ones with -to 3`},
+		{"b", core.All, 0, `chunk 4 of "b", and chunk 3 of "a"`},
+		{"a", core.All, 0, `chunk 5 has rows of table "b", and the table to restore into is "a"`},
+		{"", core.Range{From: 4, To: -1}, 2, ""},
+		{"b", core.Range{From: 4, To: -1}, 2, ""},
+		{"", core.Range{From: 0, To: 3}, 4, ""}, // it is not known which table the first two are of
+		{"b", core.Range{From: 0, To: 3}, 0, `rows of table "a"`},
+		{"b", core.Range{From: 0, To: 1}, 2, ""},
+	} {
+		target := &memTarget{keys: map[int64]bool{}}
+		r := restorer(sink, target)
+		r.Options.Table, r.Options.Range = tc.table, tc.r
+		res, err := r.Run(ctx)
+		if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) || res.Chunks != tc.chunks {
+			t.Errorf("%+v: %+v, %v", tc, res, err)
+		}
+		if err != nil && len(target.keys) != 0 {
+			t.Errorf("%+v: %d rows were inserted before the error", tc, len(target.keys))
+		}
+	}
+	// The check does not hide other problems, nor stop at those to be skipped.
+	if err := os.Remove(manifest(filepath.Join(dir, "job"), 5)); err != nil {
+		t.Fatal(err)
+	}
+	r := restorer(sink, &memTarget{keys: map[int64]bool{}})
+	r.Options.Range = core.Range{From: 4, To: -1}
+	if _, err := r.Run(ctx); err == nil || !strings.Contains(err.Error(), "is missing") {
+		t.Errorf("missing manifest: %v", err)
 	}
 }
 

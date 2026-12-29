@@ -73,6 +73,10 @@ func (k *Kind) UnmarshalText(text []byte) error {
 type Column struct {
 	Name string `json:"name"`
 	Kind Kind   `json:"kind"`
+	// Type is the type in the words of the database. It is empty if it is not
+	// known. Targets use it to refuse a column that would change what the
+	// values mean, and nothing else depends on it.
+	Type string `json:"type,omitempty"`
 }
 
 // Chunk is one batch of rows read from a source.

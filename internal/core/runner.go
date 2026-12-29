@@ -17,7 +17,9 @@ import (
 
 // Options configures one run of a job.
 type Options struct {
-	Job       string
+	Job string
+	// Table is the name of the source's table, for the manifests.
+	Table     string
 	Mode      Mode
 	ChunkSize int
 	// Workers is how many chunks are written, verified and deleted at once.
@@ -90,17 +92,20 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 	if o.Mode != ModePurge && (r.Sink == nil || r.Encoder == nil) {
 		return r.st, fmt.Errorf("mode %q needs a sink and an encoder", o.Mode)
 	}
+	start := time.Now()
 	if r.Sink != nil {
 		prev, err := LoadState(ctx, r.Sink, o.Job)
 		switch {
 		case err == nil:
 			r.st = prev
-		case !errors.Is(err, ErrNotFound):
+		case errors.Is(err, ErrNotFound):
+			created := start.UTC()
+			r.st.CreatedAt = &created
+		default:
 			return r.st, fmt.Errorf("load state: %w", err)
 		}
 	}
 
-	start := time.Now()
 	r.st.Status = StatusRunning
 	r.st.StartedAt = start.UTC()
 	r.st.RunRows = 0
@@ -354,6 +359,7 @@ func (r *Runner) write(ctx context.Context, seq int, chunk *Chunk) error {
 		Job:       r.Options.Job,
 		Seq:       seq,
 		Object:    object,
+		Table:     r.Options.Table,
 		Rows:      len(chunk.Keys),
 		Bytes:     size,
 		SHA256:    sum,

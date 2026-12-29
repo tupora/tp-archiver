@@ -175,6 +175,7 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 
 	r := &core.Runner{Source: src, Options: core.Options{
 		Job:        j.Name,
+		Table:      j.Source.Table,
 		Mode:       core.Mode(j.Mode),
 		ChunkSize:  j.ChunkSize,
 		Workers:    j.Workers,

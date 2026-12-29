@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 )
 
@@ -145,13 +146,76 @@ func (a *archive) object(ctx context.Context, m Manifest, w io.Writer) error {
 	return nil
 }
 
-// more reports whether there is a chunk after the last one that the state knows
-// of. A run that dies before its checkpoint leaves one. The other cause is that
-// the state was deleted or replaced, and then older chunks were overwritten.
-func (a *archive) more(ctx context.Context) bool {
-	// The answer is only a hint, so errors do not matter.
-	_, err := a.manifest(ctx, a.st.NextSeq)
-	return err == nil
+// maxGap is after how many numbers in a row without a manifest no more chunks
+// are expected. Every failed run can leave out a few numbers.
+const maxGap = 100
+
+// later returns how many chunks there are after the last one that the state
+// knows of.
+//
+// A run that dies before its checkpoint leaves at most one for each worker, and
+// none of their rows were deleted. The other cause is that the state was
+// deleted, or replaced by an older copy. Then these chunks can have the only
+// copy of their rows, and the next run overwrites them. If the times prove that,
+// the error is a *damage. Otherwise an error means that the storage could not be
+// read.
+func (a *archive) later(ctx context.Context) (n int, err error) {
+	for seq, gap := a.st.NextSeq, 0; gap < maxGap; seq++ {
+		m, err := a.manifest(ctx, seq)
+		var d *damage
+		if err != nil && !errors.As(err, &d) {
+			return n, fmt.Errorf("look for chunks after the last one in %s: %w", statePath(a.st.Job), err)
+		}
+		if d != nil && d.noManifest {
+			gap++
+			continue
+		}
+		gap = 0
+		n++
+		if d != nil {
+			continue
+		}
+		why := a.outdated(m)
+		if why == "" {
+			continue
+		}
+		// The job may have started again since the state was read.
+		now, err := LoadState(ctx, a.sink, a.st.Job)
+		if err != nil {
+			return n, fmt.Errorf("load state: %w", err)
+		}
+		if now.NextSeq != a.st.NextSeq || !now.UpdatedAt.Equal(a.st.UpdatedAt) {
+			return n, nil
+		}
+		return n, &damage{object: statePath(a.st.Job), msg: fmt.Sprintf("does not know of chunk %d, %s. "+
+			"The chunks from %d on can have the only copy of their rows, and the next run of the job would overwrite them. "+
+			"Do not run the job before the file is correct again; the README says how to repair it", seq, why, a.st.NextSeq)}
+	}
+	return n, nil
+}
+
+// outdated compares the times of the state and of a chunk that it does not know
+// of. If they prove that the state was deleted or replaced, it says how.
+// Otherwise it returns an empty text.
+func (a *archive) outdated(m Manifest) string {
+	switch {
+	case m.CreatedAt.IsZero():
+		return ""
+	case a.st.Status != StatusRunning && m.CreatedAt.After(a.st.UpdatedAt):
+		// A run saves the state as running before it writes any chunk.
+		return "which was written later, so it was replaced by an old copy"
+	case a.st.CreatedAt != nil && m.CreatedAt.Before(*a.st.CreatedAt):
+		return "which was written before the file was created, so an earlier one was deleted or lost, and the chunk numbers started at 0 again"
+	}
+	return ""
+}
+
+// warnLater logs that there are chunks of which it is not known whether they
+// matter.
+func (a *archive) warnLater(n int, log *slog.Logger) {
+	log.Warn("there are chunks after the last one in state.json, which are left out; if a run is active, or died and left no more of them than the job has workers, "+
+		"none of their rows are missing from the database; otherwise state.json was deleted or replaced, and they are needed",
+		"chunks", n, "after", a.st.NextSeq-1)
 }
 
 // counter counts what is written, and passes on no more than limit bytes.

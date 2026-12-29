@@ -13,6 +13,9 @@ import (
 type RestoreOptions struct {
 	Job   string
 	Range Range
+	// Table is the one that the rows must have been read from. If it is empty,
+	// it can be any table, but only one.
+	Table string
 	// DryRun reads and checks everything but inserts nothing.
 	DryRun bool
 	// SkipMissing goes on when a chunk has no manifest. If the chunk had the
@@ -72,9 +75,17 @@ func (r *Restorer) Run(ctx context.Context) (RestoreResult, error) {
 	if a.st.Status == StatusRunning {
 		log.Warn("the job is running, or its last run died; chunks that it writes from now on are not restored")
 	}
-	if last == a.st.NextSeq-1 && a.more(ctx) {
-		log.Warn("there is a chunk after the last one in state.json, which is not restored; either a run died while writing it, "+
-			"and deleted none of its rows, or state.json was deleted or replaced", "seq", a.st.NextSeq)
+	if o.Range.To == -1 {
+		n, err := a.later(ctx)
+		if err != nil {
+			return res, fmt.Errorf("%w; to restore only the chunks up to number N, use -to N", err)
+		}
+		if n > 0 {
+			a.warnLater(n, log)
+		}
+	}
+	if err := r.checkTables(ctx, a, first, last); err != nil {
+		return res, err
 	}
 	for seq := last; seq >= first; seq-- {
 		if err := ctx.Err(); err != nil {
@@ -118,6 +129,38 @@ func (r *Restorer) Run(ctx context.Context) (RestoreResult, error) {
 	return res, nil
 }
 
+// checkTables makes sure that all chunks are of the same table. Otherwise rows
+// of two tables would be mixed, and one of two rows with the same key would be
+// left out. It goes through all manifests before anything is inserted. Other
+// problems with them are reported when it is their turn.
+func (r *Restorer) checkTables(ctx context.Context, a *archive, first, last int) error {
+	table, from := r.Options.Table, -1
+	for seq := last; seq >= first; seq-- {
+		if a.unfinished[seq] {
+			continue
+		}
+		m, err := a.manifest(ctx, seq)
+		if d := (*damage)(nil); err != nil && !errors.As(err, &d) {
+			return fmt.Errorf("chunk %d: %w", seq, err)
+		}
+		switch {
+		case err != nil || m.Table == "": // an older version wrote it
+		case table == "":
+			table, from = m.Table, seq
+		case m.Table == table:
+			from = seq
+		case from < 0:
+			return fmt.Errorf("chunk %d has rows of table %q, and the table to restore into is %q; "+
+				"if that is right, name it with -table", seq, m.Table, table)
+		default:
+			return fmt.Errorf("the archive has rows of more than one table: chunk %d of %q, and chunk %d of %q; "+
+				"restore them one by one, the newer ones with -from %d and the older ones with -to %d, and name the table with -table",
+				from, table, seq, m.Table, seq+1, seq)
+		}
+	}
+	return nil
+}
+
 // read loads, checks and decodes a chunk.
 func (r *Restorer) read(ctx context.Context, a *archive, m Manifest) (*Chunk, error) {
 	ext := m.Object[len(chunkPath(m.Job, m.Seq)):]
@@ -139,6 +182,15 @@ func (r *Restorer) read(ctx context.Context, a *archive, m Manifest) (*Chunk, er
 	}
 	if chunk.Len() != m.Rows {
 		return nil, fmt.Errorf("%s has %d rows, and its manifest says %d", m.Object, chunk.Len(), m.Rows)
+	}
+	for i, col := range chunk.Columns {
+		// Not all formats keep the types. Those of the table say nothing about
+		// the archive, so without the manifest's they are unknown.
+		j := slices.IndexFunc(m.Columns, func(c Column) bool { return c.Name == col.Name })
+		chunk.Columns[i].Type = ""
+		if j >= 0 {
+			chunk.Columns[i].Type = m.Columns[j].Type
+		}
 	}
 	return chunk, nil
 }

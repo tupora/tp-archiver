@@ -111,6 +111,9 @@ func runRestore(ctx context.Context, j config.Job, table string, f restoreFlags,
 		Options: core.RestoreOptions{Job: j.Name, Range: f.chunks, DryRun: f.dryRun,
 			SkipMissing: f.skipMissing, Logger: log},
 	}
+	if f.table == "" {
+		r.Options.Table = table
+	}
 	return r.Run(ctx)
 }
 

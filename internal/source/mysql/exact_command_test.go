@@ -54,4 +54,32 @@ jobs:
 	}
 	run("chunk-00000001.parquet has 5 bytes", 1, 4, 1, "verify", "cli")
 	run("chunk-00000001.parquet has 5 bytes", 1, 4, 1, "restore", "cli")
+
+	// The job goes on with another table, whose rows have the same keys.
+	text, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(dir, "cli", "state.json")
+	old, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte(strings.Replace(string(text), "tp_test_exact", "tp_test_other", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt.exec("INSERT INTO tp_test_other VALUES (9, 'new')") // MySQL 5.7 keeps the highest key
+	run(`"rows":1`, 0, 4, 1, "run")
+	run("more than one table", 1, 4, 1, "restore", "cli")
+	run("more than one table", 1, 4, 1, "restore", "-table", "tp_test_exact", "cli")
+	run(`the table to restore into is \"tp_test_other\"`, 1, 4, 1, "restore", "-to", "0", "cli")
+	run(`"existing":2`, 0, 4, 1, "restore", "-table", "tp_test_exact", "-to", "0", "cli")
+	run(`"inserted":1`, 0, 4, 2, "restore", "-from", "2", "cli")
+
+	// An old copy of state.json does not know of chunk 2.
+	if err := os.WriteFile(state, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("does not know of chunk 2", 1, 4, 2, "verify", "cli")
+	run("does not know of chunk 2", 1, 4, 2, "restore", "cli")
 }
