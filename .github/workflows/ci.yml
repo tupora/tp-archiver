@@ -39,8 +39,8 @@ jobs:
           --ignore github.com/tupora/tp-archiver
           --disallowed_types=forbidden,restricted
 
-  # Servers differ in how they compare keys and convert text. MySQL 8.4 does not
-  # show every problem that these tests cover.
+  # Servers differ in how they compare keys, convert text and list foreign keys.
+  # MySQL 8.4 does not show every problem that these tests cover.
   exact:
     runs-on: ubuntu-latest
     strategy:

@@ -285,7 +285,7 @@ func (r *Runner) process(ctx context.Context, seq int, chunk *Chunk) error {
 			return err
 		}
 		if deleted != n {
-			r.log.Warn("some rows changed after they were read and were not deleted", "read", n, "deleted", deleted)
+			r.log.Warn("some rows were changed, or referred to by a new row, after they were read and were not deleted", "read", n, "deleted", deleted)
 		}
 	}
 	r.log.Info("chunk done", "seq", seq, "rows", n)

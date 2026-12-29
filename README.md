@@ -63,7 +63,8 @@ primary key `my_row_id`.
   their `row_start` and `row_end`. The archive holds those two only if the table declares
   them as columns.
 - If `source.table` is a view, only the view's columns are archived, but the delete removes
-  the whole row of the table behind it.
+  the whole row of the table behind it. `archive` and `purge` jobs accept a view only with
+  `foreign_keys: ignore`, see [below](#rows-that-other-rows-refer-to).
 
 **A job stops with an error at text that does not convert to Unicode exactly.** The error
 names the column, and the chunk with that row is not archived or deleted. This can happen
@@ -82,9 +83,71 @@ affected and are read without it.
   could select a different row. In other columns both are archived as the same character,
   and the archive does not show which code was stored.
 
-Do not change the table's columns while a job runs.
+Do not change the table's columns while a job runs, and do not add foreign keys that refer
+to it.
 
 Do not run the same job twice at the same time. The Helm chart prevents this.
+
+### Rows that other rows refer to
+
+**A row stays, and is not archived, while another row refers to it through a foreign key.**
+Without this, the server would delete the other row too (`ON DELETE CASCADE`), empty its
+reference (`SET NULL`), or refuse the delete and stop the job (`RESTRICT` and `NO ACTION`).
+A later run takes the row once nothing refers to it.
+
+- This applies to `archive` and `purge` jobs, and to foreign keys from any database on the
+  server. The job logs those that it found when it starts.
+- To archive a parent and its children, use one job for each table, and run the job for the
+  child table first.
+- In a table that refers to itself, a parent stays until its children are gone, so a tree can
+  take several runs. Rows that refer to each other in a circle stay. A row that refers to
+  itself is taken only with `CASCADE` or `SET NULL`, because the server refuses the others.
+- The delete checks again, with the rows locked. A new child row either keeps its parent or
+  waits for the delete and is then refused. If it keeps a parent that is already archived, a
+  later run archives that row a second time. This transaction is always `REPEATABLE READ`,
+  whatever the DSN sets, because `READ COMMITTED` does not lock enough. Inserts into both
+  tables can wait for it.
+- **References without a declared foreign key cannot be seen.** Leave such rows out with
+  `where`.
+- A foreign key that is added while a job runs is only seen by the next run. A child row
+  that is added during the delete with `foreign_key_checks` turned off can be missed too,
+  because it does not lock its parent.
+
+The user needs these rights, or the job stops before it reads any rows:
+
+| Right | Why |
+|---|---|
+| `SELECT` and `DELETE` on the table | To read the rows and to delete them. |
+| `PROCESS` on `*.*` | To see all foreign keys. MySQL hides those of tables that the user has no rights to, but a delete still acts on them. Needed even if there are none. |
+| `SELECT` on every table with a foreign key to this one | To find the rows that refer to it. |
+
+```sql
+GRANT PROCESS ON *.* TO 'archiver';
+GRANT SELECT ON shop.order_items TO 'archiver';
+```
+
+The job also stops with an error if:
+
+- `source.table` is a view. The job cannot tell for certain which table is behind it.
+- The index that a foreign key uses in the table is invisible or ignored.
+- The foreign key refers to columns that are not unique, and MySQL 5.7 runs with
+  `innodb_locks_unsafe_for_binlog`, which turns off the locks that the delete needs.
+- The two columns of a foreign key differ in type, character set or collation, in the members
+  of an ENUM, or in the digits of a DECIMAL or a time. The server allows this in some cases,
+  but compares such values differently than a query does. This also applies to a CHAR and a
+  VARCHAR with a collation that does not ignore spaces at the end (`utf8mb4_0900_*` and
+  `*_nopad_*`).
+- MySQL 5.7 or MariaDB cannot list the foreign key exactly. This can happen when the names of
+  two tables differ only in letters outside A to Z, or when a name has many of them.
+
+**`foreign_keys: ignore` in the `source` block turns all of this off.** The job then deletes
+rows whatever refers to them, so rows of other tables can be deleted or changed **without
+being archived**. It does not need `PROCESS`. Use it if you are sure that nothing refers to
+the table, or if you want the server to do this.
+
+If foreign keys refer to the table, each row that is read costs a look into an index of each
+child table, and each chunk needs a few more statements to delete. Rows that are kept are
+read again on every run. Other tables are read and deleted as if the setting were `ignore`.
 
 ### Options in the MySQL DSN
 
@@ -99,6 +162,7 @@ differs from the deleted row. This applies to the replica's DSN too:
 | `transaction_isolation` (or `tx_isolation`) set to `READ-UNCOMMITTED`, or written with `@@` and no scope | The job stops with an error. |
 | `autocommit=0` | The job stops with an error. |
 | `system_versioning_asof` (MariaDB) | The job stops with an error unless it is `DEFAULT`. |
+| `foreign_key_checks=0`, `completion_type`, `sql_select_limit` | `archive` and `purge` jobs stop with an error, unless `foreign_keys` is `ignore`. |
 
 The refused settings are checked on the server for every connection, so its own
 configuration can cause these errors as well.
@@ -214,6 +278,8 @@ Limits that keep these safe:
   files hold fewer rows than `chunk_size`.
 - If a row's `order_by` value changes during a run, the row can be archived twice or left
   for the next run, with any number of readers.
+- With `order_by`, rows that are kept because others refer to them are read again on every run,
+  like those that fail other conditions.
 - Each worker adds delete load. Set `max_lag` so that the job pauses when a replica
   falls behind.
 - MySQL before 8.0 and MariaDB before 10.3 can reuse an auto-increment value after a

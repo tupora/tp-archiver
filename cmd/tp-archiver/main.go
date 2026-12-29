@@ -137,7 +137,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (core.State, error) {
-	src, err := openSource(ctx, j)
+	src, err := openSource(ctx, j, log.With("job", j.Name))
 	if err != nil {
 		return core.State{}, err
 	}
@@ -171,7 +171,7 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 	return r.Run(ctx)
 }
 
-func openSource(ctx context.Context, j config.Job) (core.Source, error) {
+func openSource(ctx context.Context, j config.Job, log *slog.Logger) (core.Source, error) {
 	c := j.Source
 	dsn := os.Getenv(c.DSNEnv)
 	if dsn == "" {
@@ -185,7 +185,9 @@ func openSource(ctx context.Context, j config.Job) (core.Source, error) {
 	}
 	switch c.Driver {
 	case "mysql":
-		return mysql.Open(ctx, mysqlConfig(j, dsn, replica))
+		cfg := mysqlConfig(j, dsn, replica)
+		cfg.Logger = log
+		return mysql.Open(ctx, cfg)
 	default:
 		return nil, fmt.Errorf("unknown source driver %q", c.Driver)
 	}
@@ -213,6 +215,8 @@ func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
 		// put more load on the server than the setting asks for.
 		LoadRows:      keysOnly && j.Workers == 1,
 		MaxChunkBytes: j.MaxChunkMB << 20,
+
+		IgnoreForeignKeys: c.ForeignKeys == "ignore",
 	}
 }
 

@@ -79,6 +79,15 @@ func TestMySQLConfig(t *testing.T) {
 	}
 }
 
+// TestForeignKeysSetting checks that only ignore turns the checks off.
+func TestForeignKeysSetting(t *testing.T) {
+	for setting, ignore := range map[string]bool{"": false, "keep": false, "ignore": true} {
+		if c := mysqlConfig(config.Job{Source: config.Source{ForeignKeys: setting}}, "", ""); c.IgnoreForeignKeys != ignore {
+			t.Errorf("%q: got %v", setting, c.IgnoreForeignKeys)
+		}
+	}
+}
+
 func TestCLI(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
