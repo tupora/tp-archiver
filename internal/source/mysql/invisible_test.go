@@ -146,6 +146,7 @@ func TestColumnGrants(t *testing.T) {
 	exec("DROP USER IF EXISTS tp_test_grants")
 	exec("CREATE USER tp_test_grants IDENTIFIED BY 'test'")
 	defer exec("DROP USER tp_test_grants")
+	exec("GRANT PROCESS ON *.* TO tp_test_grants")                                               // to see all foreign keys
 	exec("GRANT SELECT (id, a), UPDATE (secret), DELETE ON tp_test_invisible TO tp_test_grants") // UPDATE shows the user that secret exists
 	user, err := mysql.ParseDSN(dsn)
 	if err != nil {
