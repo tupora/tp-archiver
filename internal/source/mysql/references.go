@@ -44,7 +44,7 @@ func (s *Source) prepareReferences(ctx context.Context) error {
 	}
 	// Running the queries for no key at all finds out now, before a chunk is
 	// archived, if the user lacks a right that they need.
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginDelete(ctx)
 	if err != nil {
 		return err
 	}
@@ -463,7 +463,8 @@ type parentLock struct {
 // prepareLocks finds out what has to be locked so that rows cannot gain
 // children. A new child row locks its parent only in the index that the foreign
 // key uses, and only the first row with the value if that index is not unique.
-// A lock on the rows that are to be deleted would not stop it otherwise.
+// A lock on the rows that are to be deleted would not stop it otherwise. A row
+// with an equal value cannot be added either, see beginDelete.
 func (s *Source) prepareLocks(ctx context.Context) error {
 	indexes, err := s.indexes(ctx)
 	if err != nil {
@@ -476,6 +477,7 @@ func (s *Source) prepareLocks(ctx context.Context) error {
 			break
 		}
 	}
+	gaps := false
 	for _, r := range s.references {
 		found := false
 		for _, ix := range indexes {
@@ -484,9 +486,11 @@ func (s *Source) prepareLocks(ctx context.Context) error {
 				continue
 			}
 			found = true
-			if ix.name == "PRIMARY" && containsAll(r.parents, ix.columns) {
+			unique := ix.unique && containsAll(r.parents, ix.columns)
+			if ix.name == "PRIMARY" && unique {
 				continue // locking a row always locks it in here
 			}
+			gaps = gaps || !unique // several rows can have the value
 			if ix.hidden {
 				return fmt.Errorf("foreign key %s may use the index %q, which is invisible or ignored, so rows cannot be locked in it; make the index visible, %s", r, ix.name, orIgnore)
 			}
@@ -501,7 +505,24 @@ func (s *Source) prepareLocks(ctx context.Context) error {
 			return fmt.Errorf("foreign key %s: the index that it uses in table %q is not listed, so rows cannot be locked in it", r, s.cfg.Table)
 		}
 	}
-	return nil
+	if !gaps {
+		return nil
+	}
+	return s.checkGapLocks(ctx)
+}
+
+// checkGapLocks refuses a setting of MySQL 5.7 with which the locks that
+// beginDelete needs do not exist at any isolation level.
+func (s *Source) checkGapLocks(ctx context.Context) error {
+	var off bool
+	err := s.db.QueryRowContext(ctx, "SELECT @@innodb_locks_unsafe_for_binlog").Scan(&off)
+	if serverError(err, 1193) { // unknown variable
+		return nil
+	}
+	if err == nil && off {
+		err = fmt.Errorf("a foreign key refers to columns of table %q that can have equal values in several rows, and innodb_locks_unsafe_for_binlog is on, so rows that start to refer to it could be missed; remove the setting from the server's configuration, %s", s.cfg.Table, orIgnore)
+	}
+	return err
 }
 
 func containsAll(all, some []string) bool {
@@ -562,6 +583,14 @@ func (s *Source) indexes(ctx context.Context) ([]index, error) {
 		ix.columns = append(ix.columns, column.String)
 	}
 	return all, rows.Err()
+}
+
+// beginDelete starts a transaction in which locks also cover the gaps between
+// index entries, whatever isolation level the DSN sets. Without those, a parent
+// with an equal value could be added while the rows are locked. A new child would
+// lock that one, which is not deleted, and the server would then delete the child.
+func (s *Source) beginDelete(ctx context.Context) (*sql.Tx, error) {
+	return s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 }
 
 // lockQueries builds the reads that lock n rows, so that no row can start to
@@ -635,7 +664,7 @@ func (s *Source) unreferenced(ctx context.Context, tx *sql.Tx, keys []any) ([]an
 // deleteUnreferenced deletes the rows that no other row refers to. The rows are
 // read without locks before, so they can have gained children since.
 func (s *Source) deleteUnreferenced(ctx context.Context, keys []any) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginDelete(ctx)
 	if err != nil {
 		return 0, err
 	}

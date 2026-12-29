@@ -370,6 +370,8 @@ func TestExactReferencesSharedValue(t *testing.T) {
 	r.want("SELECT * FROM c", "1 1")
 }
 
+const equalValues = "an index with equal values"
+
 // raceSetups are tables in which a new child locks its parent in different ways.
 var raceSetups = map[string]func(r *refsDB){
 	"primary key": func(r *refsDB) {
@@ -384,7 +386,7 @@ var raceSetups = map[string]func(r *refsDB){
 		r.exec("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)")
 	},
 	// Here the child of 5 locks only 4, which has the same value.
-	"an index with equal values": func(r *refsDB) { r.sharedValues() },
+	equalValues: func(r *refsDB) { r.sharedValues() },
 }
 
 // TestExactReferencesRace adds a child between the read and the delete, in every
@@ -425,7 +427,7 @@ func TestExactReferencesRace(t *testing.T) {
 				// The child waits while the rows are being deleted, and is then
 				// refused because its parent is gone.
 				keys := read().Keys
-				tx, err := s.db.BeginTx(ctx, nil)
+				tx, err := s.beginDelete(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -435,6 +437,12 @@ func TestExactReferencesRace(t *testing.T) {
 				}
 				if _, err := s.db.Exec(tc.how); !serverError(err, 1205) {
 					t.Fatalf("a child was added to a locked row: %v", err)
+				}
+				if name == equalValues {
+					// The child would lock only this new parent, and not wait.
+					if _, err := s.db.Exec("INSERT INTO t VALUES (0, 4)"); !serverError(err, 1205) {
+						t.Fatalf("a row with an equal value was added: %v", err)
+					}
 				}
 				if err := tx.Rollback(); err != nil {
 					t.Fatal(err)
@@ -461,7 +469,7 @@ func TestExactReferencesRace(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := []string{"4"}
-				if name == "an index with equal values" {
+				if name == equalValues {
 					want = []string{"4", "5"}
 				}
 				if err != nil || n != int64(5-len(want)) {
@@ -671,6 +679,27 @@ func TestExactReferencesSimilarName(t *testing.T) {
 	defer s.Close()
 	if len(s.references) != 0 {
 		t.Fatalf("found %v", s.references)
+	}
+}
+
+// TestExactReferencesNoGapLocks needs MySQL 5.7 that was started with
+// --innodb-locks-unsafe-for-binlog, which cannot be set later. A row with an equal
+// value can be added there while the others are locked.
+func TestExactReferencesNoGapLocks(t *testing.T) {
+	r := newRefsDB(t)
+	if v := r.all("SHOW VARIABLES LIKE 'innodb_locks_unsafe_for_binlog'"); len(v) == 0 || !strings.HasSuffix(v[0], " ON") {
+		t.Skip("the server always has gap locks")
+	}
+	r.sharedValues()
+	r.exec("CREATE TABLE plain (id INT PRIMARY KEY) ENGINE=InnoDB")
+	r.exec("CREATE TABLE plain_child (n INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES plain (id)) ENGINE=InnoDB")
+	r.open(Config{Table: "plain", Key: "id"}) // its values are unique
+	s, err := Open(context.Background(), Config{DSN: r.dsn, Table: "t", Key: "id", Deletes: true, Logger: quiet})
+	if err == nil {
+		s.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "innodb_locks_unsafe_for_binlog") {
+		t.Fatalf("got error %v", err)
 	}
 }
 

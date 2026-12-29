@@ -102,7 +102,9 @@ A later run takes the row once nothing refers to it.
   itself is taken only with `CASCADE` or `SET NULL`, because the server refuses the others.
 - The delete checks again, with the rows locked. A new child row either keeps its parent or
   waits for the delete and is then refused. If it keeps a parent that is already archived, a
-  later run archives that row a second time.
+  later run archives that row a second time. This transaction is always `REPEATABLE READ`,
+  whatever the DSN sets, because `READ COMMITTED` does not lock enough. Inserts into both
+  tables can wait for it.
 - **References without a declared foreign key cannot be seen.** Leave such rows out with
   `where`.
 - A foreign key that is added while a job runs is only seen by the next run. A child row
@@ -126,6 +128,8 @@ The job also stops with an error if:
 
 - `source.table` is a view. The job cannot tell for certain which table is behind it.
 - The index that a foreign key uses in the table is invisible or ignored.
+- The foreign key refers to columns that are not unique, and MySQL 5.7 runs with
+  `innodb_locks_unsafe_for_binlog`, which turns off the locks that the delete needs.
 - The two columns of a foreign key differ in type, character set or collation, or in the
   members of an ENUM. This is only possible in unusual cases.
 - MySQL 5.7 or MariaDB cannot list the foreign key exactly. This can happen when the names of
