@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "diag/**"]
   pull_request:
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
           go-version-file: go.mod
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: go test -race ./... && go test -race -v -run "TestDiag|TestLoad" ./internal/source/mysql
         env:
           TP_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/test
       - name: Check dependency licenses
