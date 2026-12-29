@@ -11,6 +11,19 @@ import (
 // those ahead of the delete costs more than it saves.
 const farApart = 100
 
+// minLoadPool is the smallest buffer pool, in bytes, with which rows are loaded
+// ahead. With 128 MB, reading during a delete made the server load many pages
+// twice.
+const minLoadPool = 256 << 20
+
+// canLoadRows reports whether the server has enough memory to load rows ahead.
+// If it does not say, the answer is no.
+func (s *Source) canLoadRows(ctx context.Context) bool {
+	var pool int64
+	err := s.db.QueryRowContext(ctx, "SELECT @@innodb_buffer_pool_size").Scan(&pool)
+	return err == nil && pool >= minLoadPool
+}
+
 // spreadOut reports whether the rows with these keys are probably in different
 // pages. It can only tell for integers, and says no for other keys.
 func spreadOut(keys []any) bool {

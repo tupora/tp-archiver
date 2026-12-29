@@ -48,7 +48,8 @@ type Config struct {
 	KeysOnly bool
 	// LoadRows makes DeleteChunk use a second connection to load rows that are
 	// spread over the table ahead of the delete. It is meant for KeysOnly,
-	// because otherwise reading the chunk has loaded them.
+	// because otherwise reading the chunk has loaded them. It has no effect on
+	// a server with little memory.
 	LoadRows bool
 	// MaxChunkBytes ends a chunk early when its values take about this much
 	// memory. A chunk always has at least one row. Zero disables.
@@ -62,6 +63,8 @@ type Source struct {
 	replica *sql.DB
 	// keepFrom is a key from which on rows must not be touched, or nil.
 	keepFrom any
+	// loadAhead is LoadRows, unless the server has too little memory for it.
+	loadAhead bool
 	// windowEnd is the last key of the current scan window, or nil if the
 	// next read has to find a new one.
 	windowEnd any
@@ -99,6 +102,7 @@ func (s *Source) prepare(ctx context.Context) error {
 	if !s.cfg.Deletes {
 		return nil
 	}
+	s.loadAhead = s.cfg.LoadRows && s.canLoadRows(ctx)
 	var version string
 	if err := s.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
 		return err
@@ -491,7 +495,7 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 	if len(c.Keys) == 0 {
 		return 0, nil
 	}
-	if s.cfg.LoadRows && spreadOut(c.Keys) {
+	if s.loadAhead && spreadOut(c.Keys) {
 		var load sync.WaitGroup
 		load.Go(func() { s.loadRows(ctx, c.Keys) })
 		defer load.Wait()

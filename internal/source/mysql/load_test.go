@@ -100,6 +100,14 @@ func TestLoadRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Close()
+			var pool int64
+			if err := db.QueryRowContext(ctx, "SELECT @@innodb_buffer_pool_size").Scan(&pool); err != nil {
+				t.Fatal(err)
+			}
+			if want := tc.load && pool >= minLoadPool; s.loadAhead != want {
+				t.Fatalf("loading ahead is %v with a buffer pool of %d bytes", s.loadAhead, pool)
+			}
+			s.loadAhead = tc.load // the test server may have little memory
 
 			// The rows themselves have to be read, not another index.
 			keys := []any{int64(3 * tc.step), int64(1 * tc.step), int64(2 * tc.step), int64(4 * tc.step)}
