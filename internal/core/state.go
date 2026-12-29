@@ -28,6 +28,17 @@ type State struct {
 	Cursor any `json:"cursor"`
 	// NextSeq is the sequence number of the next chunk to write.
 	NextSeq int `json:"next_seq"`
+	// Unfinished lists the sequence numbers below NextSeq that have been given
+	// to a chunk but have no checkpoint. After a failed run they stay here for
+	// good. Rows are only deleted after the checkpoint, so nothing is lost if
+	// the files with these numbers are missing or incomplete.
+	Unfinished []int `json:"unfinished,omitempty"`
+	// UnfinishedFrom is the sequence number from which on Unfinished lists all
+	// of them. It is nil in a state that an older version wrote.
+	UnfinishedFrom *int `json:"unfinished_from,omitempty"`
+	// CreatedAt is when the job ran for the first time. No chunk can be older. It
+	// is nil if that was with an older version.
+	CreatedAt *time.Time `json:"created_at,omitempty"`
 	// Rows and Deleted are totals across all runs; RunRows covers the latest run.
 	Rows      int64     `json:"rows"`
 	Deleted   int64     `json:"deleted"`
@@ -39,18 +50,29 @@ type State struct {
 
 // Manifest describes one archived chunk and is stored next to it.
 type Manifest struct {
-	Job       string    `json:"job"`
-	Seq       int       `json:"seq"`
-	Object    string    `json:"object"`
+	Job    string `json:"job"`
+	Seq    int    `json:"seq"`
+	Object string `json:"object"`
+	// Table is the one that the rows were read from. It is empty in manifests
+	// that older versions wrote.
+	Table     string    `json:"table,omitempty"`
 	Rows      int       `json:"rows"`
 	Bytes     int       `json:"bytes"`
 	SHA256    string    `json:"sha256"`
 	FirstKey  any       `json:"first_key"` // in read order
 	LastKey   any       `json:"last_key"`
 	CreatedAt time.Time `json:"created_at"`
+	// Columns has the kinds and types of the columns, which JSON lines do not
+	// show. It is empty in manifests that older versions wrote.
+	Columns []Column `json:"columns,omitempty"`
 }
 
 func statePath(job string) string { return job + "/state.json" }
+
+// chunkPath is the name of a chunk's files without their extension.
+func chunkPath(job string, seq int) string { return fmt.Sprintf("%s/chunk-%08d", job, seq) }
+
+func manifestPath(job string, seq int) string { return chunkPath(job, seq) + ".manifest.json" }
 
 // LoadState reads a job's state from the sink. It returns ErrNotFound if the
 // job has never run.

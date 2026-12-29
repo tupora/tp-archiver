@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,7 +17,9 @@ import (
 
 // Options configures one run of a job.
 type Options struct {
-	Job       string
+	Job string
+	// Table is the name of the source's table, for the manifests.
+	Table     string
 	Mode      Mode
 	ChunkSize int
 	// Workers is how many chunks are written, verified and deleted at once.
@@ -56,6 +59,8 @@ type Runner struct {
 	log *slog.Logger
 	mu  sync.Mutex // guards st, and orders writes of the checkpoint
 	st  State
+	// purged is how many chunks a purge has started on.
+	purged int
 }
 
 // Run executes the job until the source has no more eligible rows, the
@@ -87,21 +92,29 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 	if o.Mode != ModePurge && (r.Sink == nil || r.Encoder == nil) {
 		return r.st, fmt.Errorf("mode %q needs a sink and an encoder", o.Mode)
 	}
+	start := time.Now()
 	if r.Sink != nil {
 		prev, err := LoadState(ctx, r.Sink, o.Job)
 		switch {
 		case err == nil:
 			r.st = prev
-		case !errors.Is(err, ErrNotFound):
+		case errors.Is(err, ErrNotFound):
+			created := start.UTC()
+			r.st.CreatedAt = &created
+		default:
 			return r.st, fmt.Errorf("load state: %w", err)
 		}
 	}
 
-	start := time.Now()
 	r.st.Status = StatusRunning
 	r.st.StartedAt = start.UTC()
 	r.st.RunRows = 0
 	r.st.LastError = ""
+	if r.st.UnfinishedFrom == nil {
+		// Numbers that older versions left unfinished are not known.
+		from := r.st.NextSeq
+		r.st.UnfinishedFrom = &from
+	}
 	if err := r.save(ctx); err != nil {
 		return r.st, err
 	}
@@ -235,17 +248,30 @@ func (r *Runner) loop(ctx context.Context, src Reader, submit func(int, *Chunk),
 				r.mu.Unlock()
 				r.log.Info("dry run: would process chunk", "rows", chunk.Len())
 			} else {
-				r.mu.Lock()
-				seq := r.st.NextSeq
-				r.st.NextSeq++
-				r.mu.Unlock()
-				submit(seq, chunk)
+				submit(r.takeSeq(), chunk)
 			}
 		}
 		if err := sleep(ctx, o.Sleep); err != nil {
 			return "", err
 		}
 	}
+}
+
+// takeSeq returns the sequence number of the next chunk. The number counts as
+// unfinished until the checkpoint that allows the chunk's rows to be deleted.
+func (r *Runner) takeSeq() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Options.Mode == ModePurge {
+		// A purge writes no files. If it used up the numbers of files, they
+		// would later look like files that were lost.
+		r.purged++
+		return r.purged - 1
+	}
+	seq := r.st.NextSeq
+	r.st.NextSeq++
+	r.st.Unfinished = append(r.st.Unfinished, seq)
+	return seq
 }
 
 // process takes one chunk through write, verify, checkpoint and delete.
@@ -265,6 +291,9 @@ func (r *Runner) process(ctx context.Context, seq int, chunk *Chunk) error {
 	}
 	// NextSeq is already past seq, so this save retires the chunk's name.
 	err := r.update(ctx, func(st *State) {
+		if mode != ModePurge {
+			st.Unfinished = slices.DeleteFunc(st.Unfinished, func(n int) bool { return n == seq })
+		}
 		st.Rows += n
 		st.RunRows += n
 		st.Cursor = chunk.Cursor
@@ -313,8 +342,7 @@ func (r *Runner) write(ctx context.Context, seq int, chunk *Chunk) error {
 	size, h := len(data), sha256.New()
 	h.Write(data)
 	sum := hex.EncodeToString(h.Sum(nil))
-	base := fmt.Sprintf("%s/chunk-%08d", r.Options.Job, seq)
-	object := base + r.Encoder.Ext()
+	object := chunkPath(r.Options.Job, seq) + r.Encoder.Ext()
 
 	if err := r.Sink.Put(ctx, object, data); err != nil {
 		return fmt.Errorf("write %s: %w", object, err)
@@ -331,17 +359,19 @@ func (r *Runner) write(ctx context.Context, seq int, chunk *Chunk) error {
 		Job:       r.Options.Job,
 		Seq:       seq,
 		Object:    object,
+		Table:     r.Options.Table,
 		Rows:      len(chunk.Keys),
 		Bytes:     size,
 		SHA256:    sum,
 		FirstKey:  chunk.Keys[0],
 		LastKey:   chunk.Keys[len(chunk.Keys)-1],
 		CreatedAt: time.Now().UTC(),
+		Columns:   chunk.Columns,
 	}, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := r.Sink.Put(ctx, base+".manifest.json", manifest); err != nil {
+	if err := r.Sink.Put(ctx, manifestPath(r.Options.Job, seq), manifest); err != nil {
 		return fmt.Errorf("write manifest for %s: %w", object, err)
 	}
 	return nil

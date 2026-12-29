@@ -390,7 +390,19 @@ func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (
 			return nil, 0, fmt.Errorf("read %d columns of a table that has %d, so the rows cannot be archived safely; were its columns changed just now?",
 				len(chunk.Columns), len(s.columns))
 		}
+		if err == nil {
+			s.setTypes(chunk)
+		}
 		return chunk, size, err
+	}
+}
+
+// setTypes adds the types of the table's columns to those of a chunk.
+func (s *Source) setTypes(chunk *core.Chunk) {
+	for i, col := range chunk.Columns {
+		if c, found := find(s.columns, col.Name); found {
+			chunk.Columns[i].Type = c.sqlType
+		}
 	}
 }
 
@@ -480,9 +492,18 @@ func (s *Source) query(ctx context.Context, q string, args []any) (*core.Chunk, 
 // queryUpTo stops reading after the row that brings the values to maxBytes, if
 // that is not zero. It returns their estimated size.
 func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes int) (*core.Chunk, int, error) {
+	return s.queryOn(ctx, s.db, q, args, maxBytes)
+}
+
+// querier is a connection pool or a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (s *Source) queryOn(ctx context.Context, db querier, q string, args []any, maxBytes int) (*core.Chunk, int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
