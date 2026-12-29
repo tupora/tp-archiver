@@ -19,7 +19,6 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -655,13 +654,15 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 	if len(c.Keys) == 0 {
 		return 0, nil
 	}
+	stop := func() {}
 	if s.loadAhead && spreadOut(c.Keys) {
-		var load sync.WaitGroup
-		load.Go(func() { s.loadRows(ctx, c.Keys) })
-		defer load.Wait()
+		stop = s.startLoading(ctx, c.Keys)
+		defer stop()
 	}
-	del := s.deleteKeys
+	del := func(ctx context.Context, keys []any) (int64, error) { return s.deleteKeys(ctx, keys, stop) }
 	if len(s.references) > 0 {
+		// This one does not stop the load itself. It keeps its connection until it
+		// commits, and waiting before that would hold its locks for longer.
 		del = s.deleteUnreferenced
 	}
 	for attempt := 1; ; attempt++ {
@@ -679,11 +680,16 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 	}
 }
 
-func (s *Source) deleteKeys(ctx context.Context, keys []any) (int64, error) {
+// deleteKeys deletes rows in one statement. It calls stop, which ends the
+// loading of rows, when that has run.
+func (s *Source) deleteKeys(ctx context.Context, keys []any, stop func()) (int64, error) {
 	res, err := s.db.ExecContext(ctx, s.deleteQuery(len(keys)), keys...)
 	if err != nil {
 		return 0, err
 	}
+	// The delete has given its connection back, so the load may be using it by
+	// now. RowsAffected would then wait for that without a limit.
+	stop()
 	return res.RowsAffected()
 }
 

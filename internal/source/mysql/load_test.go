@@ -2,11 +2,16 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/tupora/tp-archiver/internal/core"
 )
@@ -44,6 +49,64 @@ func TestLoadQuery(t *testing.T) {
 	}
 	if keys[:4][3] != nil {
 		t.Error("the chunk's keys were changed")
+	}
+}
+
+// slowLoads is a server that deletes rows at once, and takes a while to load
+// them.
+type slowLoads struct {
+	driver.Conn
+	takes            time.Duration
+	loads, cancelled int
+}
+
+func (c *slowLoads) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *slowLoads) Driver() driver.Driver                        { return nil }
+func (c *slowLoads) Close() error                                 { return nil }
+
+func (c *slowLoads) ExecContext(_ context.Context, _ string, keys []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(len(keys)), nil
+}
+
+func (c *slowLoads) QueryContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.loads++
+	select {
+	case <-ctx.Done():
+		c.cancelled++
+		return nil, ctx.Err()
+	case <-time.After(c.takes):
+		return nil, errors.New("the result does not matter")
+	}
+}
+
+// TestLoadWait checks that a finished delete waits for its load, but not long.
+func TestLoadWait(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		takes, want time.Duration
+		cancelled   int
+	}{
+		{"short load", loadWait / 2, loadWait / 2, 0},
+		{"hanging load", 24 * time.Hour, loadWait, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // the clock jumps ahead
+				server := &slowLoads{takes: tc.takes}
+				s := &Source{cfg: Config{Table: "t", Key: "id"}, db: sql.OpenDB(server), loadAhead: true, keyParam: "?"}
+				defer s.Close()
+				start := time.Now()
+				n, err := s.DeleteChunk(t.Context(), &core.Chunk{Keys: []any{int64(1), int64(5000)}})
+				if n != 2 || err != nil {
+					t.Errorf("deleted %d rows, want 2 (%v)", n, err)
+				}
+				if got := time.Since(start); got != tc.want {
+					t.Errorf("took %s, want %s", got, tc.want)
+				}
+				if server.loads != 1 || server.cancelled != tc.cancelled {
+					t.Errorf("got %d loads, %d of them cancelled", server.loads, server.cancelled)
+				}
+			})
+		})
 	}
 }
 
@@ -95,7 +158,7 @@ func TestLoadRows(t *testing.T) {
 			}
 
 			s, err := Open(ctx, Config{DSN: dsn, Table: table, Key: "id", Where: "at <= '2024-01-01' + INTERVAL 45 DAY",
-				OrderBy: "at", Deletes: true, KeysOnly: true, LoadRows: tc.load})
+				OrderBy: "at", Deletes: true, Purge: true, KeysOnly: true, LoadRows: tc.load})
 			if err != nil {
 				t.Fatal(err)
 			}

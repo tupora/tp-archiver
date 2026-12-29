@@ -361,15 +361,17 @@ reader. Compare only within a column pair, because each memory size had its own 
 
 Purges with `order_by` that read only the index leave it to the deletes to load the rows. With
 one worker that happens one row after the other. Timing the steps of the spread-out purge with
-1 GB on a slow machine showed it, in five runs each: reading took 5 to 11 s and deleting 18 to
-44 s. With whole rows, reading took 22 to 28 s and deleting 7 to 10 s, at the same time.
+1 GB on a slow machine showed it, in eight runs each: reading took 5 to 11 s and deleting 18 to
+44 s. With whole rows, reading took 17 to 28 s and deleting 5 to 10 s, at the same time.
 
 So while one worker deletes a chunk, a second connection now reads half of its rows by key,
 starting from the other end. It does this only when it can help:
 
 - with one worker, because several already load rows at the same time;
 - when the keys are integers and at least 100 apart on average, because rows that are stored
-  together share pages. For the oldest 10%, loading them ahead made the purge slower;
+  together share pages. For the oldest 10%, loading them ahead made the purge slower. Keys with
+  gaps, such as Snowflake IDs, look spread out even if their rows are neighbours, so those are
+  still loaded ahead;
 - when MySQL's buffer pool has at least 256 MB. With 128 MB there was no clear gain: 22.8 s
   against 20.9 s in one benchmark, and 19 s against 14 to 22 s in another.
 
@@ -391,6 +393,10 @@ one after them, and "now" loads rows ahead. Compare only within a group of colum
 
 - **One worker on spread-out rows now takes 35% less time than with keys only at 1 GB,** and 19%
   less at 256 MB. The slowest run beat the fastest one of both earlier versions.
+- **Three other benchmarks showed smaller gains,** with eight runs each: 26% and 32% at 1 GB, and
+  10% at 256 MB. In the last one it took 8.7 s, against 9.6 s with keys only and 8.9 s with whole
+  rows. In all three, keys only had the slower table layout (see below) more often or always, so
+  the real gains may be a few percent smaller.
 - **The other setups send the same queries as before,** apart from one at the start with one
   worker and `order_by`. The ranges of their times overlap.
 - **With 128 MB nothing changes.** Both versions then take either about 18 s or about 25 s for

@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"strings"
+	"sync"
+	"time"
 )
 
 // farApart is the average distance between the keys of a chunk from which on
@@ -15,6 +17,9 @@ const farApart = 100
 // ahead. With 128 MB there was no clear gain, and reading during a delete can
 // make the server load many pages twice.
 const minLoadPool = 256 << 20
+
+// loadWait is how long loading may go on after the delete of a chunk is done.
+const loadWait = time.Second
 
 // canLoadRows reports whether the server has enough memory to load rows ahead.
 // If it does not say, the answer is no.
@@ -51,6 +56,22 @@ func (s *Source) loadQuery(keys []any) (string, []any) {
 	return "SELECT COUNT(*) FROM (SELECT " + key + " FROM " + quote(s.cfg.Table) + " WHERE " + key +
 			" IN (?" + strings.Repeat(",?", len(keys)-1) + ") ORDER BY " + key + " DESC LIMIT ?) AS loaded",
 		append(append([]any{}, keys...), len(keys)/2)
+}
+
+// startLoading runs loadRows in the background. The delete calls the returned
+// function when it is done. Loading has usually ended by then. If not, it gets
+// loadWait to do so, because cancelling it closes its connection. It must not
+// take longer, or a load that hangs keeps a finished delete from being recorded.
+func (s *Source) startLoading(ctx context.Context, keys []any) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	var load sync.WaitGroup
+	load.Go(func() { s.loadRows(ctx, keys) })
+	return func() {
+		timer := time.AfterFunc(loadWait, cancel)
+		load.Wait()
+		timer.Stop()
+		cancel()
+	}
 }
 
 // loadRows brings rows into the server's memory while DeleteChunk deletes them.
