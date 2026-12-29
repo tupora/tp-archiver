@@ -2,7 +2,9 @@ package format
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -14,7 +16,7 @@ import (
 	"github.com/tupora/tp-archiver/internal/core"
 )
 
-// Parquet writes one zstd-compressed Parquet file per chunk.
+// Parquet writes and reads one zstd-compressed Parquet file per chunk.
 type Parquet struct{}
 
 // Ext implements core.Encoder.
@@ -110,4 +112,65 @@ func appendValue(b array.Builder, v any) error {
 		return fmt.Errorf("unexpected value of type %T", v)
 	}
 	return nil
+}
+
+// Decode implements core.Decoder. The file has the kinds of its columns.
+func (Parquet) Decode(data []byte, _ []core.Column) (*core.Chunk, error) {
+	tbl, err := pqarrow.ReadTable(context.Background(), bytes.NewReader(data),
+		parquet.NewReaderProperties(memory.DefaultAllocator), pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	if err != nil {
+		return nil, err
+	}
+	defer tbl.Release()
+
+	c := &core.Chunk{Columns: make([]core.Column, tbl.NumCols()), Rows: make([][]any, tbl.NumRows())}
+	cells := make([]any, len(c.Columns)*len(c.Rows))
+	for n := range c.Rows {
+		c.Rows[n] = cells[n*len(c.Columns) : (n+1)*len(c.Columns)]
+	}
+	for i := range c.Columns {
+		field := tbl.Schema().Field(i)
+		kind, ok := kindOf(field.Type)
+		if !ok {
+			return nil, fmt.Errorf("column %q has the unexpected type %s", field.Name, field.Type)
+		}
+		c.Columns[i] = core.Column{Name: field.Name, Kind: kind}
+		n := 0
+		for _, part := range tbl.Column(i).Data().Chunks() {
+			for j := range part.Len() {
+				c.Rows[n][i] = valueAt(part, j)
+				n++
+			}
+		}
+	}
+	return c, nil
+}
+
+// kindOf is the reverse of arrowType.
+func kindOf(t arrow.DataType) (core.Kind, bool) {
+	for _, k := range []core.Kind{core.KindString, core.KindInt, core.KindUint, core.KindFloat, core.KindBytes} {
+		if arrow.TypeEqual(arrowType(k), t) {
+			return k, true
+		}
+	}
+	return 0, false
+}
+
+// valueAt copies one value, so that it does not keep the file's memory.
+func valueAt(a arrow.Array, i int) any {
+	if a.IsNull(i) {
+		return nil
+	}
+	switch a := a.(type) {
+	case *array.Int64:
+		return a.Value(i)
+	case *array.Uint64:
+		return a.Value(i)
+	case *array.Float64:
+		return a.Value(i)
+	case *array.Binary:
+		return append([]byte{}, a.Value(i)...)
+	default:
+		return strings.Clone(a.(*array.String).Value(i))
+	}
 }
