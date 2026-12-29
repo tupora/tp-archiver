@@ -18,8 +18,8 @@ other tools can read.
 ## Install
 
 Each [release](https://github.com/tupora/tp-archiver/releases) publishes these, all with the
-same version. If that page is still empty, there is no release yet: use Go, or build the
-image with `docker build -t <registry>/tp-archiver .` and set `image.repository` in the chart.
+same version. If that page is still empty, there is no release yet: use Go, or
+[build the image yourself](#build-the-image-yourself).
 
 - **Binaries** for Linux and macOS, on amd64 and arm64. `checksums.txt` holds their SHA-256
   checksums:
@@ -45,6 +45,18 @@ With Go:
 
 ```bash
 go install github.com/tupora/tp-archiver/cmd/tp-archiver@latest
+```
+
+### Build the image yourself
+
+Push the image to a registry that your cluster can pull from. Set its tag in the chart too,
+because the chart otherwise asks for the tag of a release:
+
+```bash
+docker build -t <registry>/tp-archiver:dev .
+docker push <registry>/tp-archiver:dev
+helm install tp-archiver charts/tp-archiver -f values.yaml \
+  --set image.repository=<registry>/tp-archiver --set image.tag=dev
 ```
 
 ## Quick start
