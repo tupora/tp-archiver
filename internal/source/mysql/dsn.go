@@ -16,6 +16,16 @@ import (
 // how values arrive here, because the changed values would be archived and the
 // original rows deleted.
 func open(dsn string) (*sql.DB, error) {
+	conn, err := connector(dsn, func(*mysql.Config) {})
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(checkedConnector{conn}), nil
+}
+
+// connector parses the DSN for open and openTarget. The function can change
+// more options.
+func connector(dsn string, change func(*mysql.Config)) (driver.Connector, error) {
 	cfg, err := parseDSN(inUTC(dsn))
 	if err != nil {
 		return nil, err
@@ -41,11 +51,12 @@ func open(dsn string) (*sql.DB, error) {
 			}
 		}
 	}
+	change(cfg)
 	conn, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, errDSN // err can repeat parts of the DSN
 	}
-	return sql.OpenDB(checkedConnector{conn}), nil
+	return conn, nil
 }
 
 // inUTC makes UTC the time zone of the session. TIMESTAMP values arrive as local
