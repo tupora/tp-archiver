@@ -10,11 +10,12 @@ purges with `order_by` read only the key and `order_by` columns, and Parquet tak
 memory. With 1 GB of memory for MySQL and four at once
 ([results](#reading-less-and-using-less-memory), percentages from unrounded medians):
 
-- **Purges were faster than four pt-archiver processes** in both runs that compared them,
-  by 7 to 34% comparing the medians of the fastest setup. For the spread-out rows, that is
-  where tp-archiver was half as fast before.
-- **Archives of old rows were faster too,** by 19 to 23%. For archives of spread-out rows
-  the two runs disagree: 7% faster in one, 20% slower in the other.
+- **Purges were faster than four pt-archiver processes** in all three benchmarks that compared
+  them, by 7 to 34% comparing the medians of the fastest setup. For the spread-out rows, that is
+  where tp-archiver was half as fast before. In the most reliable benchmark, the third, the lead
+  was 30% for old rows and 7% for spread-out rows, where the ranges of the runs overlap.
+- **Archives of old rows were faster too,** by 16 to 23%. Archives of spread-out rows were 20 to
+  22% slower in two of the benchmarks and 6% faster in the other.
 - **tp-archiver used 30 to 70 MB,** and the four pt-archiver processes 131 MB together.
 
 The rest of this section is about the earlier version.
@@ -333,7 +334,10 @@ versions ran on the same machine in the same benchmark:
 ### Purge times
 
 Medians of eight runs, going through the setups in both directions. All setups have one
-reader. Compare only within a column pair, because each memory size had its own machine.
+reader. Compare only within a column pair, because each memory size had its own machine. This
+benchmark was not balanced: "after" always had the faster [table layout](#the-order-of-the-runs).
+Gains of less than 10% with 1 GB, and of up to about 20% with 128 MB, may come from that. For
+old rows with one worker and 1 GB, a balanced benchmark showed 2% instead of 8%.
 
 | Job and setup | 1 GB, before | 1 GB, after | 128 MB, before | 128 MB, after |
 |---|---|---|---|---|
@@ -399,39 +403,38 @@ one after them, and "now" loads rows ahead. Compare only within a group of colum
   the real gains may be a few percent smaller.
 - **The other setups send the same queries as before,** apart from one at the start with one
   worker and `order_by`. The ranges of their times overlap.
-- **With 128 MB nothing changes.** Both versions then take either about 18 s or about 25 s for
-  the spread-out rows. In 16 runs each, the slow case came up 7 times before and 8 times now, and
-  the means were 21.1 and 21.4 s.
-- **How much was lost before varies between benchmarks.** The 13% above did not show up here. On
-  two faster machines, one benchmark had no loss either (4.3 s and 4.2 s), but the other had 17%
-  (4.3 s and 5.0 s, three runs each).
-- **The order of the runs matters.** Deleting and restoring the rows makes the table alternate
-  between two layouts, which differ by up to 60 MB in what a purge reads. With an even number of
-  setups, as in the table before this one, each setup always gets the same layout. Differences of
-  a few percent there may come from that. This benchmark gave every setup both layouts equally
-  often.
+- **With 128 MB there is no clear change,** because rows are not loaded ahead there. Both
+  versions mostly took either about 18 s or about 25 s for the spread-out rows. In 16 runs each,
+  the slow case came up 7 times before and 8 times now, and the means were 21.1 and 21.4 s. In an
+  earlier benchmark with eight runs each they were 19.0 and 21.8 s.
+- **How much was lost before varies between benchmarks.** Of seven with 1 GB, three had a loss of
+  13 to 17%. The other four, including this one, had none.
+- **This benchmark was balanced:** every setup had both [table layouts](#the-order-of-the-runs)
+  equally often.
 - **Not tested:** keys that are not integers, which are never loaded ahead, other chunk sizes,
   and a key that is not the primary key, where loading ahead may not help.
 
 ### Against four pt-archiver processes, with 1 GB
 
-Two benchmarks, three runs each. The first had the same purges and JSON lines archives, but
-not yet the change to Parquet. tp-archiver used the date index and four workers.
+Three benchmarks. The first two have three runs each. In the purges of the first,
+pt-archiver always had the slower [table layout](#the-order-of-the-runs) and tp-archiver the
+faster one. The third is balanced and has eight runs each. The first did not have the change to
+Parquet yet, and the third left Parquet out. tp-archiver used the date index and four workers.
 
-| Job | Setup | First | Second | Memory |
-|---|---|---|---|---|
-| Purge, oldest 10% | pt-archiver, 4 processes | 4.3 s (4.2 to 4.8) | 4.2 s (4.2 to 4.2) | 131 MB |
-| | tp-archiver | 3.1 s (3.0 to 3.4) | 3.0 s (3.0 to 3.2) | 30 MB |
-| | tp-archiver, 4 readers | 2.8 s (2.8 to 3.6) | 2.9 s (2.8 to 3.0) | 31 MB |
-| Purge, 1% spread out | pt-archiver, 4 processes | 3.0 s (2.9 to 3.2) | 1.8 s (1.7 to 1.9) | 131 MB |
-| | tp-archiver | 3.0 s (3.0 to 3.0) | 1.4 s (1.4 to 1.7) | 29 MB |
-| | tp-archiver, 4 readers | 2.8 s (2.5 to 2.9) | 1.5 s (1.5 to 1.6) | 30 MB |
-| Archive, oldest 10% | pt-archiver, 4 processes | 5.2 s (5.2 to 5.3) | 5.3 s (5.1 to 5.5) | 131 MB |
-| | tp-archiver, JSON lines, 4 readers | 4.2 s (4.2 to 4.6) | 4.1 s (3.9 to 4.1) | 39 MB |
-| | tp-archiver, Parquet, 4 readers | | 4.1 s (4.0 to 4.2) | 68 MB |
-| Archive, 1% spread out | pt-archiver, 4 processes | 3.0 s (3.0 to 3.1) | 1.9 s (1.9 to 1.9) | 131 MB |
-| | tp-archiver, JSON lines, 4 readers | 3.5 s (3.5 to 3.8) | 1.7 s (1.7 to 1.7) | 34 MB |
-| | tp-archiver, Parquet, 4 readers | | 1.8 s (1.8 to 1.9) | 61 MB |
+| Job | Setup | First | Second | Third, balanced | Memory |
+|---|---|---|---|---|---|
+| Purge, oldest 10% | pt-archiver, 4 processes | 4.3 s (4.2 to 4.8) | 4.2 s (4.2 to 4.2) | 4.3 s (4.0 to 4.5) | 131 MB |
+| | tp-archiver | 3.1 s (3.0 to 3.4) | 3.0 s (3.0 to 3.2) | 3.3 s (2.9 to 3.5) | 30 MB |
+| | tp-archiver, 4 readers | 2.8 s (2.8 to 3.6) | 2.9 s (2.8 to 3.0) | 3.0 s (2.8 to 3.1) | 31 MB |
+| Purge, 1% spread out | pt-archiver, 4 processes | 3.0 s (2.9 to 3.2) | 1.8 s (1.7 to 1.9) | 2.7 s (2.5 to 3.1) | 131 MB |
+| | tp-archiver | 3.0 s (3.0 to 3.0) | 1.4 s (1.4 to 1.7) | 2.7 s (2.5 to 3.0) | 29 MB |
+| | tp-archiver, 4 readers | 2.8 s (2.5 to 2.9) | 1.5 s (1.5 to 1.6) | 2.5 s (2.5 to 2.9) | 30 MB |
+| Archive, oldest 10% | pt-archiver, 4 processes | 5.2 s (5.2 to 5.3) | 5.3 s (5.1 to 5.5) | 5.3 s (4.9 to 5.7) | 131 MB |
+| | tp-archiver, JSON lines, 4 readers | 4.2 s (4.2 to 4.6) | 4.1 s (3.9 to 4.1) | 4.5 s (4.3 to 4.8) | 39 MB |
+| | tp-archiver, Parquet, 4 readers | | 4.1 s (4.0 to 4.2) | | 68 MB |
+| Archive, 1% spread out | pt-archiver, 4 processes | 3.0 s (3.0 to 3.1) | 1.9 s (1.9 to 1.9) | 2.8 s (2.7 to 2.9) | 131 MB |
+| | tp-archiver, JSON lines, 4 readers | 3.5 s (3.5 to 3.8) | 1.7 s (1.7 to 1.7) | 3.4 s (3.3 to 3.4) | 34 MB |
+| | tp-archiver, Parquet, 4 readers | | 1.8 s (1.8 to 1.9) | | 61 MB |
 
 Memory is the highest resident memory of the tool in the second benchmark, added up over its
 processes. Memory that processes share is counted more than once.
@@ -447,8 +450,27 @@ processes. Memory that processes share is counted more than once.
 Purges used about 30 MB before and after. The Parquet files have the same size as before for
 this table. With 20 kB of text in each row they were 1.4% larger in a separate test.
 
-All 592 runs behind this section finished, and none lost, duplicated or wrongly deleted a row.
-Neither did any of the 1,280 runs behind the part about loading rows ahead.
+All 592 runs behind the rest of this section finished, and none lost, duplicated or wrongly
+deleted a row. Neither did any of the 1,280 runs behind the part about loading rows ahead, or of
+the 130 in the third benchmark against pt-archiver.
+
+### The order of the runs
+
+Every run deletes rows from the same table, and they are put back afterwards. That makes the
+table alternate between two layouts. With 1 GB, purges of the oldest 10% through the date index
+read about 250 MB on one of them and 290 MB on the other.
+
+- **One layout is slower.** With 256 MB or more, purges of the oldest 10% took 3 to 5% longer on
+  it on average, and those of spread-out rows 2 to 4%. With 128 MB it was up to 22% for old rows,
+  and the times of spread-out rows varied too much to tell.
+- **Most benchmarks here did not account for it.** Three runs cannot be split evenly between two
+  layouts. With an even number of setups, each one even got the same layout every time. That was
+  the case for the split jobs, [several readers](#several-readers) and the
+  [purge times](#purge-times) above.
+- **The workflow now does.** Every setup runs twice in a row, which gives it both layouts, and
+  every second pair runs in the opposite order. For old and for spread-out rows, the first four
+  purges do not count, because they differ from later ones. The third benchmark above left out
+  only the first.
 
 ## Why the date index was slower for spread-out rows
 
@@ -508,19 +530,21 @@ shuffled order.
 ## Limits
 
 - One table shape and an idle server. Every run of the benchmark had its own machine. Except
-  for the comparison with four pt-archiver processes, which was run twice, each table comes
-  from one run for each memory size.
+  for the comparison with four pt-archiver processes, which was run three times, each table
+  comes from one run for each memory size.
 - The server was on the same machine. With a slower network, every statement costs more,
   which should hurt setups that send one per row.
 - For spread-out rows, four pt-archiver processes were tried only on the date index, not on
   separate key ranges, which may be faster. Those rows do not compare the best of each.
   The same goes for splitting tp-archiver's key walk.
-- In the [split-job runs](#splitting-tp-archiver-by-date-range), the setups ran in the same
-  order in all three repetitions, so an effect of that order would not average out. The
-  benchmark has been fixed since: it now starts each repetition with another setup and goes
-  through them backwards every other time.
+- Only the benchmarks marked as balanced gave every setup both
+  [table layouts](#the-order-of-the-runs) equally often. Do not rely on differences of a few
+  percent in the others.
 - Only one chunk size was tried. Larger chunks may favour either tool.
 - Crashes, replication lag, uploads to S3 and archiving into another table were not tested.
 - This project is ours, not Percona's. To repeat the measurements, start the **Benchmark
-  against pt-archiver** workflow by hand and choose the `memory` size. With 128 MB and every
-  setup it takes about 2 hours and 20 minutes. It leaves the raw results and pt-archiver's exact commands as an artifact.
+  against pt-archiver** workflow by hand and choose the `memory` size. It makes four runs of
+  each setup, and `repetitions` has to be a multiple of 4. With every setup, it should take 2 to
+  2 and a half hours with 1 GB and about 4 and a half hours with 128 MB. These are estimates;
+  `strategies` limits it to some of the setups. It leaves the raw results and pt-archiver's exact
+  commands as an artifact.

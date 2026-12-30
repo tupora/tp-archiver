@@ -9,8 +9,8 @@ on:
         description: Rows in the test table
         default: "5000000"
       repetitions:
-        description: Runs of each strategy
-        default: "3"
+        description: Runs of each strategy, a multiple of 4
+        default: "4"
       strategies:
         description: Run only the strategies matching this regular expression
         default: ""
@@ -30,7 +30,7 @@ concurrency:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 330
     env:
       TP_BENCH_DATA: ${{ github.workspace }}/bench-data
       TP_BENCH_OUT: ${{ github.workspace }}/bench-out
@@ -62,7 +62,7 @@ jobs:
             --entrypoint sleep percona/percona-toolkit:3.7.2 infinity
           docker exec tools sh -c 'command -v pt-archiver tp-archiver timeout'
       - name: Run benchmark
-        run: go test ./internal/source/mysql -run TestComparePtArchiver -v -timeout 170m
+        run: go test ./internal/source/mysql -run TestComparePtArchiver -v -timeout 320m
         env:
           TP_BENCH_CONTAINER: tools
           TP_BENCH_ROWS: ${{ inputs.rows }}

@@ -244,8 +244,8 @@ position saved in the old zone, so it can skip rows: 7 hours of them when going 
 to UTC. Before the next run, do one of these:
 
 - Give the job a new name.
-- While the job is not running, set only `cursor` to `null` in `<job>/state.json` in the
-  job's storage, and keep `next_seq` as it is.
+- While the job is not running, run `tp-archiver reset <job>`. It clears `cursor` and keeps
+  `next_seq` as it is; add `-yes` to skip the question.
 
 Either way the job copies the table again from the start, so rows it had already copied are
 archived a second time. **Never delete `state.json`**: chunk numbers would start at 0 again,

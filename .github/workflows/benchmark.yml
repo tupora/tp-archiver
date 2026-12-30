@@ -1,6 +1,6 @@
 name: Benchmark
 
-# Takes about 35 minutes of runner time, so it runs only by hand. The results
+# Takes about 50 minutes of runner time, so it runs only by hand. The results
 # are recorded in docs/benchmarks.md.
 on:
   workflow_dispatch:
