@@ -461,8 +461,9 @@ table alternate between two layouts. With 1 GB, purges of the oldest 10% through
 read about 250 MB on one of them and 290 MB on the other.
 
 - **One layout is slower.** With 256 MB or more, purges of the oldest 10% took 3 to 5% longer on
-  it on average, and those of spread-out rows 2 to 4%. With 128 MB it was up to 22% for old rows,
-  and the times of spread-out rows varied too much to tell.
+  it on average, and those of spread-out rows 2 to 4%. With 128 MB it was up to 25% for old rows
+  ([run](https://github.com/tupora/tp-archiver/actions/runs/52575890415)), and the times of
+  spread-out rows varied too much to tell.
 - **Most benchmarks here did not account for it.** Three runs cannot be split evenly between two
   layouts. With an even number of setups, each one even got the same layout every time. That was
   the case for the split jobs, [several readers](#several-readers) and the

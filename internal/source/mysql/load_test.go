@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -58,6 +59,22 @@ type slowLoads struct {
 	driver.Conn
 	takes            time.Duration
 	loads, cancelled int
+	loaded           atomic.Bool // whether the load has ended
+}
+
+// deletedRows is the result of a delete. Reading it before the load has ended is
+// an error: the load may be using the connection of the delete by then, and
+// database/sql would wait for that without a limit.
+type deletedRows struct {
+	driver.Result
+	server *slowLoads
+}
+
+func (r deletedRows) RowsAffected() (int64, error) {
+	if !r.server.loaded.Load() {
+		return 0, errors.New("the result was read before the load ended")
+	}
+	return r.Result.RowsAffected()
 }
 
 func (c *slowLoads) Connect(context.Context) (driver.Conn, error) { return c, nil }
@@ -65,11 +82,12 @@ func (c *slowLoads) Driver() driver.Driver                        { return nil }
 func (c *slowLoads) Close() error                                 { return nil }
 
 func (c *slowLoads) ExecContext(_ context.Context, _ string, keys []driver.NamedValue) (driver.Result, error) {
-	return driver.RowsAffected(len(keys)), nil
+	return deletedRows{driver.RowsAffected(len(keys)), c}, nil
 }
 
 func (c *slowLoads) QueryContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.loads++
+	defer c.loaded.Store(true)
 	select {
 	case <-ctx.Done():
 		c.cancelled++
@@ -79,7 +97,8 @@ func (c *slowLoads) QueryContext(ctx context.Context, _ string, _ []driver.Named
 	}
 }
 
-// TestLoadWait checks that a finished delete waits for its load, but not long.
+// TestLoadWait checks that a finished delete waits for its load, but not long,
+// and that it does so before it reads its result.
 func TestLoadWait(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
