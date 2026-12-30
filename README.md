@@ -136,6 +136,11 @@ to UTC. Before the next run, do one of these:
 - While the job is not running, run `tp-archiver reset <job>`. It clears `cursor` and keeps
   `next_seq` as it is; add `-yes` to skip the question.
 
+A run that is killed, by `SIGKILL` or by the machine running out of memory, never gets to change
+the job's status, so it stays `running` and `reset` refuses it. Add `-force` to reset it anyway,
+or run the job once more until it completes. `-yes` on its own never overrides the refusal: a
+live run would write its cursor back after the reset.
+
 Either way the job copies the table again from the start, so rows it had already copied are
 archived a second time. **Never delete `state.json`**: chunk numbers would start at 0 again,
 and new files would replace older ones, which may hold the only copy of their rows.

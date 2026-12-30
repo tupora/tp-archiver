@@ -153,8 +153,43 @@ func TestResetRefusesARunningJob(t *testing.T) {
 	if !strings.Contains(out.String(), "in progress") {
 		t.Errorf("the refusal does not say why:\n%s", out.String())
 	}
+	// A run that was killed leaves the same status, so the refusal names the way out.
+	for _, want := range []string{"-force", "killed"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the refusal does not mention %q:\n%s", want, out.String())
+		}
+	}
 	if st := loadSaved(t, dir, "copied"); st.Cursor == nil {
 		t.Error("the cursor was cleared while a run was in progress")
+	}
+}
+
+// A run that was killed never changes the status, so -force resets the job anyway. The chunk
+// numbers and the totals stay, so the next run cannot overwrite the chunks already archived.
+func TestResetForcesARunningJob(t *testing.T) {
+	dir := t.TempDir()
+	path := resetConfig(t, dir, "copy")
+	saveState(t, dir, core.State{Job: "copied", Status: core.StatusRunning, Cursor: 42, NextSeq: 7, Rows: 900})
+
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"reset", "-config", path, "-yes", "-force", "copied"}, &out, &out); code != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "killed") {
+		t.Errorf("the output does not say why the override was needed:\n%s", out.String())
+	}
+	st := loadSaved(t, dir, "copied")
+	if st.Cursor != nil {
+		t.Errorf("cursor is %v, want null", st.Cursor)
+	}
+	if st.NextSeq != 7 {
+		t.Errorf("next_seq is %d, want 7", st.NextSeq)
+	}
+	if st.Rows != 900 {
+		t.Errorf("rows is %d, want 900", st.Rows)
+	}
+	if st.Status != core.StatusRunning {
+		t.Errorf("status is %q, want it left as the run left it", st.Status)
 	}
 }
 

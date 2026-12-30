@@ -34,7 +34,7 @@ Usage:
   tp-archiver run      [-config FILE] [-dry-run] [JOB...]   run jobs once and exit
   tp-archiver validate [-config FILE]                       check the config file
   tp-archiver status   [-config FILE] [JOB...]              print the state of jobs
-  tp-archiver reset    [-config FILE] [-yes] JOB...         start a copy job again from the top
+  tp-archiver reset    [-config FILE] [-yes] [-force] JOB... start a copy job again from the top
   tp-archiver tui      [-config FILE] [-every 2s] [JOB...]  open the dashboard
   tp-archiver version
 
@@ -61,6 +61,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
 	path := fs.String("config", "tp-archiver.yaml", "")
 	var yes *bool
+	var force *bool
 
 	var dryRun *bool
 	var every *time.Duration
@@ -77,6 +78,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		every = fs.Duration("every", 2*time.Second, "")
 	case "reset":
 		yes = fs.Bool("yes", false, "")
+		force = fs.Bool("force", false, "")
 	case "validate", "status":
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n%s", cmd, usage)
@@ -142,7 +144,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		answers := bufio.NewReader(stdin)
 		code := 0
 		for _, j := range jobs {
-			if err := resetJob(ctx, j, *yes, answers, stdout); err != nil {
+			if err := resetJob(ctx, j, *yes, *force, answers, stdout); err != nil {
 				fmt.Fprintf(stderr, "%s: %v\n", j.Name, err)
 				code = 1
 			}
@@ -255,7 +257,7 @@ var stdin io.Reader = os.Stdin
 // resetJob puts a copy job back to the start of its table: the cursor is cleared and everything
 // else is kept, so the next run reads the table again and writes chunks after the ones already
 // archived. Deleting the state instead would start the chunk numbers at 0 and overwrite them.
-func resetJob(ctx context.Context, j config.Job, yes bool, answers *bufio.Reader, stdout io.Writer) error {
+func resetJob(ctx context.Context, j config.Job, yes, force bool, answers *bufio.Reader, stdout io.Writer) error {
 	if j.Mode != "copy" {
 		return fmt.Errorf("only a copy job resumes from a cursor: this one is in %s mode", j.Mode)
 	}
@@ -270,8 +272,15 @@ func resetJob(ctx context.Context, j config.Job, yes bool, answers *bufio.Reader
 	if err != nil {
 		return err
 	}
+	// A run that was killed, by SIGKILL or by an out-of-memory kill, never changes the status, so
+	// the refusal alone would leave the job stuck; -force is the way out, and -yes is not (#42).
 	if st.Status == core.StatusRunning {
-		return errors.New("a run of this job is in progress: stop it before resetting the cursor")
+		if !force {
+			return errors.New("a run of this job is in progress: stop it before resetting the cursor. " +
+				"A run that was killed, by SIGKILL or by the machine running out of memory, leaves this status behind: " +
+				"use -force to reset it anyway, or run the job once more until it completes")
+		}
+		fmt.Fprintf(stdout, "%s: its last run left the status running, so it may have been killed; resetting it anyway\n", j.Name)
 	}
 	if st.Cursor == nil {
 		fmt.Fprintf(stdout, "%s: the cursor is already empty, so the next run starts at the beginning of the table\n", j.Name)
