@@ -83,7 +83,7 @@ func Verify(ctx context.Context, sink Sink, job string, r Range, log *slog.Logge
 	if r.To != -1 {
 		return res, nil
 	}
-	n, err := a.later(ctx)
+	found, err := a.later(ctx)
 	var d *damage
 	switch {
 	case errors.As(err, &d):
@@ -91,8 +91,8 @@ func Verify(ctx context.Context, sink Sink, job string, r Range, log *slog.Logge
 		res.Problems++
 	case err != nil:
 		return res, err
-	case n > 0:
-		a.warnLater(n, log.With("job", job))
+	case len(found) > 0:
+		a.warnLater(len(found), log.With("job", job))
 	}
 	return res, nil
 }

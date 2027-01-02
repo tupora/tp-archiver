@@ -93,11 +93,12 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 		return r.st, fmt.Errorf("mode %q needs a sink and an encoder", o.Mode)
 	}
 	start := time.Now()
+	known := false // whether there is a state
 	if r.Sink != nil {
 		prev, err := LoadState(ctx, r.Sink, o.Job)
 		switch {
 		case err == nil:
-			r.st = prev
+			r.st, known = prev, true
 		case errors.Is(err, ErrNotFound):
 			created := start.UTC()
 			r.st.CreatedAt = &created
@@ -106,15 +107,17 @@ func (r *Runner) Run(ctx context.Context) (State, error) {
 		}
 	}
 
+	if o.Mode != ModePurge {
+		if err := r.keepUnknown(ctx, known); err != nil {
+			return r.st, err
+		}
+	}
+
 	r.st.Status = StatusRunning
 	r.st.StartedAt = start.UTC()
 	r.st.RunRows = 0
 	r.st.LastError = ""
-	if r.st.UnfinishedFrom == nil {
-		// Numbers that older versions left unfinished are not known.
-		from := r.st.NextSeq
-		r.st.UnfinishedFrom = &from
-	}
+	r.recordUnfinished()
 	if err := r.save(ctx); err != nil {
 		return r.st, err
 	}
@@ -255,6 +258,79 @@ func (r *Runner) loop(ctx context.Context, src Reader, submit func(int, *Chunk),
 			return "", err
 		}
 	}
+}
+
+// recordUnfinished makes sure that the state lists unfinished chunks from now on.
+func (r *Runner) recordUnfinished() {
+	if r.st.UnfinishedFrom == nil {
+		// Numbers that older versions left unfinished are not known.
+		from := r.st.NextSeq
+		r.st.UnfinishedFrom = &from
+	}
+}
+
+// keepUnknown makes sure that the run does not overwrite chunks that the state
+// does not know of. Nothing has been written when it returns an error.
+//
+// If the state was provably deleted or replaced, it returns an error. Otherwise
+// a run may have died, or the state is a copy that was made during a run, and
+// nothing tells which. In the second case the chunks can have the only copy of
+// their rows. So in both cases they are kept and count from now on, and the
+// run goes on after them. If a run died, their rows are archived again with
+// higher numbers, which win in a restore.
+func (r *Runner) keepUnknown(ctx context.Context, known bool) error {
+	a := &archive{sink: r.Sink, st: r.st}
+	if !known {
+		// A run saves the state before it writes any chunk, so one chunk is
+		// enough to show that there was a state.
+		for seq := range maxGap {
+			_, err := a.manifest(ctx, seq)
+			var d *damage
+			switch {
+			case errors.As(err, &d) && d.noManifest:
+			case err != nil && d == nil:
+				return fmt.Errorf("look for chunks of earlier runs: %w", err)
+			default:
+				return fmt.Errorf("%s is missing, but chunk %d exists, so the file was deleted or lost. "+
+					"The run would overwrite chunks that can have the only copy of their rows; the README says how to repair this", statePath(r.st.Job), seq)
+			}
+		}
+		return nil
+	}
+
+	found, err := a.later(ctx)
+	if err != nil {
+		return err
+	}
+	if len(found) == 0 && r.st.Status != StatusRunning {
+		return nil
+	}
+	r.recordUnfinished()
+	// The copy of a state can also list chunks as unfinished that were finished
+	// after it was made.
+	check := slices.Clone(r.st.Unfinished)
+	if len(found) > 0 {
+		for ; r.st.NextSeq <= found[len(found)-1]; r.st.NextSeq++ {
+			check = append(check, r.st.NextSeq)
+		}
+	}
+	var kept []int
+	r.st.Unfinished = nil
+	for _, seq := range check {
+		ok, err := a.intact(ctx, seq)
+		if err != nil {
+			return fmt.Errorf("check chunk %d of an earlier run: %w", seq, err)
+		}
+		if ok {
+			kept = append(kept, seq)
+		} else {
+			r.st.Unfinished = append(r.st.Unfinished, seq)
+		}
+	}
+	if len(kept) > 0 {
+		r.log.Warn("state.json did not know that these chunks are complete; they are kept, and some of their rows may be archived again", "chunks", kept)
+	}
+	return nil
 }
 
 // takeSeq returns the sequence number of the next chunk. The number counts as

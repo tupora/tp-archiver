@@ -76,12 +76,12 @@ func (r *Restorer) Run(ctx context.Context) (RestoreResult, error) {
 		log.Warn("the job is running, or its last run died; chunks that it writes from now on are not restored")
 	}
 	if o.Range.To == -1 {
-		n, err := a.later(ctx)
+		found, err := a.later(ctx)
 		if err != nil {
 			return res, fmt.Errorf("%w; to restore only the chunks up to number N, use -to N", err)
 		}
-		if n > 0 {
-			a.warnLater(n, log)
+		if len(found) > 0 {
+			a.warnLater(len(found), log)
 		}
 	}
 	if err := r.checkTables(ctx, a, first, last); err != nil {

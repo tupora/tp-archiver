@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -393,17 +394,15 @@ func TestNoState(t *testing.T) {
 	}
 }
 
-// If state.json is deleted, a new one starts at 0 again and older chunks are
-// overwritten. The files after the last one are the trace of that.
+// If state.json was deleted, older versions started a new one at 0 and overwrote
+// chunks. The files after the last one are the trace of that.
 func TestReplacedStateIsNoticed(t *testing.T) {
 	sink, dir := newArchive(t, 50)
 	state := filepath.Join(dir, "state.json")
-	if err := os.Remove(state); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runner(newMemSource(20), sink, core.ModeArchive).Run(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	edit(t, state, func(m map[string]any) {
+		m["next_seq"] = 2
+		m["created_at"] = m["updated_at"]
+	})
 	staleState(t, sink, "does not know of chunk 2, which was written before the file was created")
 
 	// Older versions did not record when the file was created, so this can also
@@ -541,6 +540,117 @@ func TestRepairOfStateCopiedDuringRun(t *testing.T) {
 	target := &memTarget{keys: map[int64]bool{}}
 	if _, err := restorer(sink, target).Run(context.Background()); err != nil || len(target.keys) != 50 {
 		t.Errorf("restore: %v, %d of 50 rows", err, len(target.keys))
+	}
+}
+
+// refused checks that a run stops before it writes or deletes anything.
+func refused(t *testing.T, sink core.Sink, dir, want string) {
+	t.Helper()
+	before := files(t, dir)
+	for _, mode := range []core.Mode{core.ModeArchive, core.ModeCopy} {
+		src := newMemSource(30)
+		if _, err := runner(src, sink, mode).Run(context.Background()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", mode, err, want)
+		}
+		if len(src.keys) != 30 {
+			t.Errorf("%s: %d of 30 rows are left in the source", mode, len(src.keys))
+		}
+	}
+	if !maps.Equal(before, files(t, dir)) {
+		t.Error("the run changed files")
+	}
+}
+
+// files returns the contents of a folder.
+func files(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m[e.Name()] = string(data)
+	}
+	return m
+}
+
+func TestRunRefusesOutdatedState(t *testing.T) {
+	ctx := context.Background()
+	sink, dir := newArchive(t, 20)
+	state := filepath.Join(dir, "state.json")
+	old, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner(newMemSource(30), sink, core.ModeArchive).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, sink, dir, "does not know of chunk 2, which was written later")
+
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	// The first chunks can be of a failed run.
+	if err := os.Remove(manifest(dir, 0)); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, sink, dir, "job/state.json is missing, but chunk 1 exists")
+
+	denied := &deniedSink{Sink: sink, denied: "00000000.manifest"}
+	refused(t, denied, dir, "look for chunks of earlier runs")
+
+	// What the README says about a file that is missing.
+	if err := os.WriteFile(state, []byte(`{"job": "job", "next_seq": 5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := runner(newMemSource(30), sink, core.ModeArchive).Run(ctx); err != nil || st.NextSeq != 8 {
+		t.Errorf("repaired: %+v, %v", st, err)
+	}
+}
+
+// A copy of the state that was made during a run looks like the state of a run
+// that died. The next run must go on, and must not overwrite the chunks that it
+// does not know of, or leave them out of a restore.
+func TestRunKeepsChunksItDoesNotKnow(t *testing.T) {
+	ctx := context.Background()
+	sink, dir := newArchive(t, 50)
+	edit(t, filepath.Join(dir, "state.json"), func(m map[string]any) {
+		m["status"] = core.StatusRunning
+		m["next_seq"] = 3
+		m["unfinished"] = []int{1, 2}
+	})
+	// Chunk 3 was not finished.
+	if err := os.Remove(manifest(dir, 3)); err != nil {
+		t.Fatal(err)
+	}
+	before := files(t, dir)
+
+	src := newMemSource(60)
+	src.keys = src.keys[50:]
+	st, err := runner(src, sink, core.ModeArchive).Run(ctx)
+	if err != nil || st.NextSeq != 6 || !slices.Equal(st.Unfinished, []int{3}) {
+		t.Fatalf("%+v, %v", st, err)
+	}
+	after := files(t, dir)
+	for name, data := range before {
+		if name != "state.json" && after[name] != data {
+			t.Errorf("%s was overwritten", name)
+		}
+	}
+	target := &memTarget{keys: map[int64]bool{}}
+	if _, err := restorer(sink, target).Run(ctx); err != nil || len(target.keys) != 50 {
+		t.Errorf("restore: %v, %d of 50 rows", err, len(target.keys))
+	}
+	if res, log, err := verify(t, sink, core.All); err != nil || res.Problems != 0 {
+		t.Errorf("verify: %+v, %v\n%s", res, err, log)
 	}
 }
 
