@@ -18,6 +18,11 @@ jobs:
       # keep it only when well under 1% of the rows match: otherwise it can be
       # much slower. See docs/benchmarks.md.
       order_by: created_at
+      # Rows that other rows refer to through a foreign key are kept. This needs
+      # the PROCESS privilege. "ignore" deletes them, and with ON DELETE CASCADE
+      # also the rows that refer to them, without archiving those. See "Rows that
+      # other rows refer to" in the README.
+      foreign_keys: keep # keep (default) or ignore
     sink:
       driver: s3
       bucket: my-archive

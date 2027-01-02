@@ -47,6 +47,9 @@ type Source struct {
 	OrderBy string `yaml:"order_by"`
 	// ScanWindow bounds how many keys one query scans when OrderBy is unset.
 	ScanWindow int `yaml:"scan_window"`
+	// ForeignKeys is keep, to leave rows that others refer to through a foreign
+	// key, or ignore, to delete them too.
+	ForeignKeys string `yaml:"foreign_keys"`
 }
 
 // Sink selects where archived rows go. Path applies to the local driver, the
@@ -110,6 +113,9 @@ func Parse(data []byte) (*Config, error) {
 		}
 		if j.Readers == 0 {
 			j.Readers = 1
+		}
+		if j.Source.ForeignKeys == "" {
+			j.Source.ForeignKeys = "keep"
 		}
 		if j.Source.ScanWindow == 0 && j.Source.OrderBy == "" {
 			j.Source.ScanWindow = 50000
@@ -211,6 +217,7 @@ func (c *Config) validate() error {
 		check(j.Source.ReplicaDSNEnv == "" || envRE.MatchString(j.Source.ReplicaDSNEnv), "source.replica_dsn_env %s", envRule)
 		check(j.Source.Table != "", "source.table is required")
 		check(j.Source.Key != "", "source.key is required")
+		check(j.Source.ForeignKeys == "keep" || j.Source.ForeignKeys == "ignore", "source.foreign_keys must be keep or ignore")
 		check(j.MaxLag == 0 || j.Source.ReplicaDSNEnv != "", "max_lag needs source.replica_dsn_env")
 
 		if j.Sink == nil {

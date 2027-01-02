@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # from release.yml
 
 permissions:
   contents: read
@@ -39,8 +40,8 @@ jobs:
           --ignore github.com/tupora/tp-archiver
           --disallowed_types=forbidden,restricted
 
-  # Servers differ in how they compare keys and convert text. MySQL 8.4 does not
-  # show every problem that these tests cover.
+  # Servers differ in how they compare keys, convert text and list foreign keys.
+  # MySQL 8.4 does not show every problem that these tests cover.
   exact:
     runs-on: ubuntu-latest
     strategy:
@@ -73,3 +74,14 @@ jobs:
       - run: docker run --rm -v "$PWD/examples:/examples:ro" tp-archiver validate -config /examples/config.yaml
       - run: helm lint charts/tp-archiver
       - run: helm template test charts/tp-archiver
+      # What release.yml does with a tag, but with a registry that is thrown away.
+      - name: Package a release without publishing it
+        run: |
+          docker run -d -p 5000:5000 registry:2
+          docker buildx create --use --driver-opt network=host
+          for command in archives chart push-image push-chart check-public; do
+            scripts/release.sh "$command" v0.0.0-ci
+          done
+          test "$(docker run --rm "$REGISTRY/tp-archiver:0.0.0-ci" version)" = v0.0.0-ci
+        env:
+          REGISTRY: localhost:5000/test

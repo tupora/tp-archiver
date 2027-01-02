@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -19,6 +20,11 @@ type column struct {
 	charset string
 	// invisible says that SELECT * leaves the column out.
 	invisible bool
+	// sqlType is the type in the words of the server.
+	sqlType string
+	// generated says that the server computes the column, so that nothing can be
+	// inserted into it.
+	generated bool
 }
 
 // lossless lists the character sets in which every stored text has its own
@@ -29,6 +35,11 @@ var lossless = map[string]bool{
 	"latin1": true, // the server maps all 256 bytes
 	"binary": true,
 }
+
+// generatedRE matches how servers mark a generated column. MariaDB before 10.2
+// says only VIRTUAL or PERSISTENT. MySQL says DEFAULT_GENERATED about a column
+// that only has an expression as its default.
+var generatedRE = regexp.MustCompile(`(?i)\b(VIRTUAL|STORED|PERSISTENT)\b`)
 
 func newColumn(name, sqlType, collation string) (column, error) {
 	c := column{name: name, param: "?"}
@@ -174,6 +185,8 @@ func (s *Source) describe(ctx context.Context) ([]column, error) {
 			return nil, err
 		}
 		c.invisible = strings.Contains(strings.ToUpper(extra), "INVISIBLE")
+		c.sqlType = strings.ToLower(sqlType)
+		c.generated = generatedRE.MatchString(extra)
 		cols = append(cols, c)
 	}
 	return cols, rows.Err()

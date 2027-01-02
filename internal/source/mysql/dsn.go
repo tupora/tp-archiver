@@ -15,7 +15,17 @@ import (
 // open prepares a connection pool. It overrides the driver options that change
 // how values arrive here, because the changed values would be archived and the
 // original rows deleted.
-func open(dsn string) (*sql.DB, error) {
+func open(dsn string, checks ...sessionCheck) (*sql.DB, error) {
+	conn, err := connector(dsn, func(*mysql.Config) {})
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(checkedConnector{conn, append([]sessionCheck{checkValues}, checks...)}), nil
+}
+
+// connector parses the DSN for open and openTarget. The function can change
+// more options.
+func connector(dsn string, change func(*mysql.Config)) (driver.Connector, error) {
 	cfg, err := parseDSN(inUTC(dsn))
 	if err != nil {
 		return nil, err
@@ -32,7 +42,7 @@ func open(dsn string) (*sql.DB, error) {
 		return nil, err
 	}
 	// Without a scope, @@ sets the isolation level of the next transaction only,
-	// which checkSession cannot see.
+	// which checkValues cannot see.
 	for name, value := range cfg.Params {
 		set := strings.ToLower(strings.ReplaceAll(name+"="+value, "`", ""))
 		for _, isolation := range []string{"@@transaction_isolation", "@@tx_isolation"} {
@@ -41,11 +51,12 @@ func open(dsn string) (*sql.DB, error) {
 			}
 		}
 	}
+	change(cfg)
 	conn, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, errDSN // err can repeat parts of the DSN
 	}
-	return sql.OpenDB(checkedConnector{conn}), nil
+	return conn, nil
 }
 
 // inUTC makes UTC the time zone of the session. TIMESTAMP values arrive as local
@@ -69,28 +80,37 @@ func inUTC(dsn string) string {
 
 // checkedConnector checks every connection, because the server's configuration
 // can change while a job runs.
-type checkedConnector struct{ driver.Connector }
+type checkedConnector struct {
+	driver.Connector
+	checks []sessionCheck
+}
+
+// sessionCheck refuses settings, given by name in lower case. The values are in
+// upper case, and those that the server does not know are missing.
+type sessionCheck func(vars map[string]string) error
 
 func (c checkedConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := c.Connector.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkSession(ctx, conn); err != nil {
+	vars, err := sessionVariables(ctx, conn)
+	for _, check := range c.checks {
+		if err == nil {
+			err = check(vars)
+		}
+	}
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
 }
 
-// checkSession refuses settings that make the server change values. It asks the
-// server for them, because the DSN can set them in many ways, and the server's
+// checkValues refuses settings that make the server change values. They come
+// from the server, because the DSN can set them in many ways, and the server's
 // own configuration can too.
-func checkSession(ctx context.Context, conn driver.Conn) error {
-	vars, err := sessionVariables(ctx, conn)
-	if err != nil {
-		return err
-	}
+func checkValues(vars map[string]string) error {
 	// The results are what is archived. The other two apply to the keys that
 	// rows are deleted by.
 	for _, name := range []string{"character_set_results", "character_set_client", "character_set_connection"} {
@@ -117,8 +137,25 @@ func checkSession(ctx context.Context, conn driver.Conn) error {
 	return nil
 }
 
-// sessionVariables returns the settings that checkSession needs, in upper case.
-// Those that the server does not know are missing.
+// checkForDeletes refuses settings under which rows could be deleted although
+// others refer to them.
+func checkForDeletes(vars map[string]string) error {
+	if vars["foreign_key_checks"] != "ON" {
+		return errors.New("foreign_key_checks is off, so the server would not notice rows that lose the row they refer to; set foreign_key_checks=1 in the DSN, or set source.foreign_keys to ignore")
+	}
+	if vars["completion_type"] != "NO_CHAIN" {
+		return fmt.Errorf("completion_type is %s, so a delete would start another transaction that does not end; set completion_type=0 in the DSN", vars["completion_type"])
+	}
+	if v := vars["sql_select_limit"]; v != noLimit {
+		return fmt.Errorf("sql_select_limit is %s, so the list of foreign keys could be cut short; remove it from the DSN", v)
+	}
+	return nil
+}
+
+// noLimit is the default of sql_select_limit.
+const noLimit = "18446744073709551615"
+
+// sessionVariables returns the settings that the checks need.
 func sessionVariables(ctx context.Context, conn driver.Conn) (map[string]string, error) {
 	q, ok := conn.(driver.QueryerContext)
 	if !ok {
@@ -126,7 +163,8 @@ func sessionVariables(ctx context.Context, conn driver.Conn) (map[string]string,
 	}
 	rows, err := q.QueryContext(ctx, `SHOW SESSION VARIABLES WHERE Variable_name IN ('character_set_client',
 		'character_set_connection', 'character_set_results', 'sql_mode', 'transaction_isolation', 'tx_isolation',
-		'autocommit', 'system_versioning_asof')`, nil)
+		'autocommit', 'system_versioning_asof', 'foreign_key_checks', 'completion_type',
+		'sql_select_limit')`, nil)
 	if err != nil {
 		return nil, err
 	}

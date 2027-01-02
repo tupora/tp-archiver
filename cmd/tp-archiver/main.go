@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -28,18 +29,32 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
+// versionOf returns set, the version given at build time. "go install ...@v1.2.3"
+// gives none, but Go records the module's version in the binary.
+func versionOf(set string, info *debug.BuildInfo) string {
+	if set != "dev" || info == nil || info.Main.Version == "" || info.Main.Version == "(devel)" {
+		return set
+	}
+	return info.Main.Version
+}
+
 const usage = `tp-archiver moves old database rows to cheaper storage.
 
 Usage:
   tp-archiver run      [-config FILE] [-dry-run] [JOB...]   run jobs once and exit
+  tp-archiver verify   [-config FILE] [-from N] [-to N] [JOB...]
+                                                            check that archives are complete and intact
+  tp-archiver restore  [-config FILE] [-table NAME] [-from N] [-to N] [-dry-run] [-skip-missing] JOB
+                                                            put archived rows back into a table
   tp-archiver validate [-config FILE]                       check the config file
   tp-archiver status   [-config FILE] [JOB...]              print the state of jobs
   tp-archiver reset    [-config FILE] [-yes] JOB...         start a copy job again from the top
   tp-archiver tui      [-config FILE] [-every 2s] [JOB...]  open the dashboard
   tp-archiver version
 
-With no JOB, every job in the config is selected.
-Exit codes: 0 success, 1 a job or command failed, 2 bad usage or config.
+With no JOB, every job in the config is selected, except by restore, which needs one.
+-from and -to are the numbers of the first and last chunk, as in the file names.
+Exit codes: 0 success, 1 a job or command failed, or verify found problems, 2 bad usage or config.
 `
 
 func main() {
@@ -64,17 +79,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	var dryRun *bool
 	var every *time.Duration
+	chunks := core.All
+	var restore restoreFlags
 	switch cmd {
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return 0
 	case "version":
-		fmt.Fprintln(stdout, version)
+		info, _ := debug.ReadBuildInfo()
+		fmt.Fprintln(stdout, versionOf(version, info))
 		return 0
 	case "run":
 		dryRun = fs.Bool("dry-run", false, "")
 	case "tui":
 		every = fs.Duration("every", 2*time.Second, "")
+	case "verify":
+		chunkFlags(fs, &chunks)
+	case "restore":
+		chunkFlags(fs, &chunks)
+		dryRun = fs.Bool("dry-run", false, "")
+		fs.StringVar(&restore.table, "table", "", "")
+		fs.BoolVar(&restore.skipMissing, "skip-missing", false, "")
 	case "reset":
 		yes = fs.Bool("yes", false, "")
 	case "validate", "status":
@@ -100,6 +125,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if cmd == "restore" && fs.NArg() != 1 || cmd == "verify" && chunks != core.All && len(jobs) != 1 {
+		fmt.Fprintf(stderr, "%s needs the name of one job here\n\n%s", cmd, usage)
+		return 2
+	}
+
 	switch cmd {
 	case "validate":
 		fmt.Fprintf(stdout, "%s is valid: %d job(s)\n", *path, len(jobs))
@@ -117,6 +147,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				"rows", st.RunRows, "total_rows", st.Rows)
 		}
 		if failed {
+			return 1
+		}
+	case "verify":
+		log := slog.New(slog.NewJSONHandler(stderr, nil))
+		if !verifyJobs(ctx, jobs, chunks, fs.NArg() > 0, log) {
+			return 1
+		}
+	case "restore":
+		log := slog.New(slog.NewJSONHandler(stderr, nil))
+		restore.dryRun, restore.chunks = *dryRun, chunks
+		if !restoreJob(ctx, jobs[0], restore, log) {
 			return 1
 		}
 	case "status":
@@ -159,7 +200,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (core.State, error) {
-	src, err := openSource(ctx, j)
+	src, err := openSource(ctx, j, log.With("job", j.Name))
 	if err != nil {
 		return core.State{}, err
 	}
@@ -167,6 +208,7 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 
 	r := &core.Runner{Source: src, Options: core.Options{
 		Job:        j.Name,
+		Table:      j.Source.Table,
 		Mode:       core.Mode(j.Mode),
 		ChunkSize:  j.ChunkSize,
 		Workers:    j.Workers,
@@ -193,7 +235,7 @@ func runJob(ctx context.Context, j config.Job, dryRun bool, log *slog.Logger) (c
 	return r.Run(ctx)
 }
 
-func openSource(ctx context.Context, j config.Job) (core.Source, error) {
+func openSource(ctx context.Context, j config.Job, log *slog.Logger) (core.Source, error) {
 	c := j.Source
 	dsn := os.Getenv(c.DSNEnv)
 	if dsn == "" {
@@ -207,7 +249,9 @@ func openSource(ctx context.Context, j config.Job) (core.Source, error) {
 	}
 	switch c.Driver {
 	case "mysql":
-		return mysql.Open(ctx, mysqlConfig(j, dsn, replica))
+		cfg := mysqlConfig(j, dsn, replica)
+		cfg.Logger = log
+		return mysql.Open(ctx, cfg)
 	default:
 		return nil, fmt.Errorf("unknown source driver %q", c.Driver)
 	}
@@ -235,6 +279,8 @@ func mysqlConfig(j config.Job, dsn, replica string) mysql.Config {
 		// put more load on the server than the setting asks for.
 		LoadRows:      keysOnly && j.Workers == 1,
 		MaxChunkBytes: j.MaxChunkMB << 20,
+
+		IgnoreForeignKeys: c.ForeignKeys == "ignore",
 	}
 }
 

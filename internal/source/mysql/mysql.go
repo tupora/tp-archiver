@@ -5,6 +5,9 @@
 // few rows match. With OrderBy it walks a secondary index instead, reading
 // only the rows that match. Rows are deleted by key in both cases. Split
 // divides either walk between several readers.
+//
+// Rows that other rows refer to through a foreign key are left out of both
+// walks, and checked again in the transaction that deletes.
 package mysql
 
 import (
@@ -13,6 +16,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -57,6 +61,11 @@ type Config struct {
 	// MaxChunkBytes ends a chunk early when its values take about this much
 	// memory. A chunk always has at least one row. Zero disables.
 	MaxChunkBytes int
+	// IgnoreForeignKeys deletes rows even if other rows refer to them. Without
+	// it, such rows are neither read nor deleted, if Deletes is set.
+	IgnoreForeignKeys bool
+	// Logger is told which foreign keys are honoured. Nil means slog.Default.
+	Logger *slog.Logger
 }
 
 // Source implements core.Splitter.
@@ -78,6 +87,12 @@ type Source struct {
 	// keyParam stands for a key in a delete. It is set once, because rows are
 	// deleted while a reader may be replacing columns.
 	keyParam string
+	// references are the foreign keys that refer to the table. If there are any,
+	// a delete locks rows in the parentLocks first. keyIndex makes it find the
+	// rows by the index of the key.
+	references  []reference
+	parentLocks []parentLock
+	keyIndex    string
 	// fits is how many rows like the last ones fit in MaxChunkBytes, or zero
 	// before the first read. All parts share it.
 	fits *atomic.Int64
@@ -91,7 +106,11 @@ type Source struct {
 
 // Open connects to the server and checks that it is reachable.
 func Open(ctx context.Context, cfg Config) (*Source, error) {
-	db, err := connect(ctx, cfg.DSN)
+	var checks []sessionCheck
+	if cfg.keepsReferred() {
+		checks = append(checks, checkForDeletes)
+	}
+	db, err := connect(ctx, cfg.DSN, checks...)
 	if err != nil {
 		return nil, fmt.Errorf("mysql source: %w", err)
 	}
@@ -101,6 +120,9 @@ func Open(ctx context.Context, cfg Config) (*Source, error) {
 	}
 	return s, nil
 }
+
+// keepsReferred reports whether rows that other rows refer to must stay.
+func (c Config) keepsReferred() bool { return c.Deletes && !c.IgnoreForeignKeys }
 
 func (s *Source) prepare(ctx context.Context) error {
 	var err error
@@ -115,6 +137,11 @@ func (s *Source) prepare(ctx context.Context) error {
 	s.keyParam = s.param(s.cfg.Key)
 	if !s.cfg.Deletes {
 		return nil
+	}
+	if s.cfg.keepsReferred() {
+		if err := s.prepareReferences(ctx); err != nil {
+			return err
+		}
 	}
 	s.loadAhead = s.cfg.LoadRows && s.canLoadRows(ctx)
 	var version string
@@ -148,8 +175,8 @@ func remembersAutoIncrement(version string) bool {
 	return major >= 8
 }
 
-func connect(ctx context.Context, dsn string) (*sql.DB, error) {
-	db, err := open(dsn)
+func connect(ctx context.Context, dsn string, checks ...sessionCheck) (*sql.DB, error) {
+	db, err := open(dsn, checks...)
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +248,9 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 		return "", nil, err
 	}
 	conds, args = append(conds, walk...), append(args, walkArgs...)
+	if len(s.references) > 0 {
+		conds = append(conds, s.notReferred(""))
+	}
 	list := "*"
 	for _, c := range s.columns {
 		// A purge keeps no copy, and its user may have no right to read them all.
@@ -239,10 +269,14 @@ func (s *Source) selectQuery(cursor, through any, limit int) (string, []any, err
 	return q + " ORDER BY " + s.order("") + " LIMIT ?", append(args, limit), nil
 }
 
-func (s *Source) deleteQuery(n int) string {
+// keyParams stands for n keys in a delete.
+func (s *Source) keyParams(n int) string {
 	param := cmp.Or(s.keyParam, "?")
-	q := "DELETE FROM " + quote(s.cfg.Table) + " WHERE " + quote(s.cfg.Key) +
-		" IN (" + param + strings.Repeat(","+param, n-1) + ")"
+	return param + strings.Repeat(","+param, n-1)
+}
+
+func (s *Source) deleteQuery(n int) string {
+	q := "DELETE FROM " + quote(s.cfg.Table) + " WHERE " + quote(s.cfg.Key) + " IN (" + s.keyParams(n) + ")"
 	if s.cfg.Where != "" {
 		q += " AND (" + s.cfg.Where + ")"
 	}
@@ -355,7 +389,19 @@ func (s *Source) readRows(ctx context.Context, cursor, through any, limit int) (
 			return nil, 0, fmt.Errorf("read %d columns of a table that has %d, so the rows cannot be archived safely; were its columns changed just now?",
 				len(chunk.Columns), len(s.columns))
 		}
+		if err == nil {
+			s.setTypes(chunk)
+		}
 		return chunk, size, err
+	}
+}
+
+// setTypes adds the types of the table's columns to those of a chunk.
+func (s *Source) setTypes(chunk *core.Chunk) {
+	for i, col := range chunk.Columns {
+		if c, found := find(s.columns, col.Name); found {
+			chunk.Columns[i].Type = c.sqlType
+		}
 	}
 }
 
@@ -445,9 +491,18 @@ func (s *Source) query(ctx context.Context, q string, args []any) (*core.Chunk, 
 // queryUpTo stops reading after the row that brings the values to maxBytes, if
 // that is not zero. It returns their estimated size.
 func (s *Source) queryUpTo(ctx context.Context, q string, args []any, maxBytes int) (*core.Chunk, int, error) {
+	return s.queryOn(ctx, s.db, q, args, maxBytes)
+}
+
+// querier is a connection pool or a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (s *Source) queryOn(ctx context.Context, db querier, q string, args []any, maxBytes int) (*core.Chunk, int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -592,8 +647,9 @@ func convert(v any, kind core.Kind) (any, error) {
 }
 
 // DeleteChunk implements core.Source. It re-applies the where condition, so a
-// row that stopped matching since it was read is left alone. Deadlocks and
-// lock timeouts are retried: the server has rolled the statement back.
+// row that stopped matching since it was read is left alone. So is one that
+// another row refers to by now. Deadlocks and lock timeouts are retried: the
+// statement, or the whole transaction if it is one, has been rolled back.
 func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) {
 	if len(c.Keys) == 0 {
 		return 0, nil
@@ -603,19 +659,18 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 		stop = s.startLoading(ctx, c.Keys)
 		defer stop()
 	}
-	q := s.deleteQuery(len(c.Keys))
+	del := func(ctx context.Context, keys []any) (int64, error) { return s.deleteKeys(ctx, keys, stop) }
+	if len(s.references) > 0 {
+		// This one does not stop the load itself. It keeps its connection until it
+		// commits, and waiting before that would hold its locks for longer.
+		del = s.deleteUnreferenced
+	}
 	for attempt := 1; ; attempt++ {
-		res, err := s.db.ExecContext(ctx, q, c.Keys...)
-		if err == nil {
-			// The delete has given its connection back, so the load may be using
-			// it by now. RowsAffected would then wait for that without a limit.
-			stop()
-			return res.RowsAffected()
-		}
-		var myErr *mysql.MySQLError
-		retryable := errors.As(err, &myErr) && (myErr.Number == 1213 || myErr.Number == 1205)
+		n, err := del(ctx, c.Keys)
+		// The third is MariaDB's: a row changed after the transaction began.
+		retryable := serverError(err, 1213) || serverError(err, 1205) || serverError(err, 1020)
 		if !retryable || attempt == 5 {
-			return 0, err
+			return n, err
 		}
 		select {
 		case <-ctx.Done():
@@ -623,6 +678,19 @@ func (s *Source) DeleteChunk(ctx context.Context, c *core.Chunk) (int64, error) 
 		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
 		}
 	}
+}
+
+// deleteKeys deletes rows in one statement. It calls stop, which ends the
+// loading of rows, when that has run.
+func (s *Source) deleteKeys(ctx context.Context, keys []any, stop func()) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.deleteQuery(len(keys)), keys...)
+	if err != nil {
+		return 0, err
+	}
+	// The delete has given its connection back, so the load may be using it by
+	// now. RowsAffected would then wait for that without a limit.
+	stop()
+	return res.RowsAffected()
 }
 
 // Lag implements core.Source.
