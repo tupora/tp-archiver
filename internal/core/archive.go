@@ -150,28 +150,27 @@ func (a *archive) object(ctx context.Context, m Manifest, w io.Writer) error {
 // are expected. Every failed run can leave out a few numbers.
 const maxGap = 100
 
-// later returns how many chunks there are after the last one that the state
-// knows of.
+// later returns the numbers of the chunks after the last one that the state
+// knows of, in order.
 //
 // A run that dies before its checkpoint leaves at most one for each worker, and
 // none of their rows were deleted. The other cause is that the state was
 // deleted, or replaced by an older copy. Then these chunks can have the only
-// copy of their rows, and the next run overwrites them. If the times prove that,
-// the error is a *damage. Otherwise an error means that the storage could not be
+// copy of their rows. If the times prove that, the error is a *damage. Otherwise an error means that the storage could not be
 // read.
-func (a *archive) later(ctx context.Context) (n int, err error) {
+func (a *archive) later(ctx context.Context) (found []int, err error) {
 	for seq, gap := a.st.NextSeq, 0; gap < maxGap; seq++ {
 		m, err := a.manifest(ctx, seq)
 		var d *damage
 		if err != nil && !errors.As(err, &d) {
-			return n, fmt.Errorf("look for chunks after the last one in %s: %w", statePath(a.st.Job), err)
+			return found, fmt.Errorf("look for chunks after the last one in %s: %w", statePath(a.st.Job), err)
 		}
 		if d != nil && d.noManifest {
 			gap++
 			continue
 		}
 		gap = 0
-		n++
+		found = append(found, seq)
 		if d != nil {
 			continue
 		}
@@ -182,16 +181,16 @@ func (a *archive) later(ctx context.Context) (n int, err error) {
 		// The job may have started again since the state was read.
 		now, err := LoadState(ctx, a.sink, a.st.Job)
 		if err != nil {
-			return n, fmt.Errorf("load state: %w", err)
+			return found, fmt.Errorf("load state: %w", err)
 		}
 		if now.NextSeq != a.st.NextSeq || !now.UpdatedAt.Equal(a.st.UpdatedAt) {
-			return n, nil
+			return found, nil
 		}
-		return n, &damage{object: statePath(a.st.Job), msg: fmt.Sprintf("does not know of chunk %d, %s. "+
-			"The chunks from %d on can have the only copy of their rows, and the next run of the job would overwrite them. "+
-			"Do not run the job before the file is correct again; the README says how to repair it", seq, why, a.st.NextSeq)}
+		return found, &damage{object: statePath(a.st.Job), msg: fmt.Sprintf("does not know of chunk %d, %s. "+
+			"The chunks from %d on can have the only copy of their rows. "+
+			"The job does not run before the file is correct again; the README says how to repair it", seq, why, a.st.NextSeq)}
 	}
-	return n, nil
+	return found, nil
 }
 
 // outdated compares the times of the state and of a chunk that it does not know
@@ -208,6 +207,19 @@ func (a *archive) outdated(m Manifest) string {
 		return "which was written before the file was created, so an earlier one was deleted or lost, and the chunk numbers started at 0 again"
 	}
 	return ""
+}
+
+// intact reports whether a chunk has a manifest and the file that it describes.
+// An error means that the storage could not be read.
+func (a *archive) intact(ctx context.Context, seq int) (bool, error) {
+	m, err := a.manifest(ctx, seq)
+	if err == nil {
+		err = a.object(ctx, m, io.Discard)
+	}
+	if d := (*damage)(nil); errors.As(err, &d) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // warnLater logs that there are chunks of which it is not known whether they

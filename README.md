@@ -248,8 +248,8 @@ to UTC. Before the next run, do one of these:
   `next_seq` as it is; add `-yes` to skip the question.
 
 Either way the job copies the table again from the start, so rows it had already copied are
-archived a second time. **Never delete `state.json`**: chunk numbers would start at 0 again,
-and new files would replace older ones, which may hold the only copy of their rows. An older
+archived a second time. **Never delete `state.json`**: it says
+which chunks count, and the job does not run without it while it finds older chunks. An older
 copy of the file from a backup does the same harm. `verify` and `restore` need the file, too.
 
 ## Checking an archive
@@ -283,19 +283,24 @@ in a row, the check of that job stops.
 
 ### If `state.json` does not know of some chunks
 
-There are two causes, and `verify` and `restore` use the times in the files to tell them apart:
+There are two causes, and the commands use the times in the files to tell them apart:
 
 - **`state.json` was deleted, or replaced by an older copy.** The chunks that it does not know of
-  can hold the only copy of their rows. `verify` reports a problem, and `restore` stops.
-- **A run died while it wrote them.** Their rows were not deleted, and the next run replaces these
-  files. The log has a warning with their number, and they are left out.
+  can hold the only copy of their rows. `verify` reports a problem. `restore` stops, and so does
+  `run`, before it writes or deletes anything.
+- **A run died while it wrote them.** Their rows were not deleted. `verify` and `restore` leave these
+  files out, with their number in a warning. The next run keeps the complete ones, continues after
+  them, and archives their rows again if they still match.
 
 The times cannot always show the first cause: not if the copy was made during a run, nor if an
-older version created `state.json`. Then you see the warning, too. A run that died leaves at most
-as many chunks as the job has `workers`. **If there are more, treat it as the first cause.**
+older version created `state.json`. Then you see the warning, too, and the next run keeps
+the chunks in the same way, so nothing is overwritten. Before that run, `restore` leaves them out. A
+run that died leaves at most as many chunks as the job has `workers`. **If there are more, treat it as
+the first cause.**
 
-To repair it, suspend the job first, because its next run would overwrite those chunks. Put the
-newest `state.json` back. If no copy knows of all chunks, edit the file:
+To repair it, suspend the job first. Put the newest `state.json` back. If no copy knows of all chunks,
+edit the file. If there is no file, create one with `{"job": "orders", "next_seq": 0}` and the name of
+your job; the totals then start at 0, and a `copy` job copies the table again.
 
 1. Set `next_seq` to one more than the highest number in the names of the job's files.
 2. Remove `unfinished_from`.
@@ -303,10 +308,13 @@ newest `state.json` back. If no copy knows of all chunks, edit the file:
    during a run lists chunks there that were finished later.
 
 Then run `verify`. It reports numbers without a manifest as problems that may be harmless, and
-`restore` needs `-skip-missing` to go past them. Chunks that were already overwritten are lost.
+`restore` needs `-skip-missing` to go past them. Chunks that a version without this check already
+overwrote are lost.
 
 After this repair, files that a failed run left behind count as well. If a row was edited after
 such a run, `restore` can bring back the older version of it.
+
+The check needs about 100 small reads from storage at the start of each `archive` and `copy` run.
 
 ## Restoring rows
 
