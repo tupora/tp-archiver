@@ -506,9 +506,41 @@ func TestOldStateIsNoticed(t *testing.T) {
 		m["next_seq"] = 7
 		m["status"] = core.StatusCompleted
 		delete(m, "unfinished_from")
+		delete(m, "unfinished")
 	})
 	if res, log, _ := verify(t, sink, core.All); res.Chunks != 5 || res.Problems != 2 || !strings.Contains(log, "00000002.manifest.json is missing. The number may be of a failed run") {
 		t.Errorf("repaired: %+v\n%s", res, log)
+	}
+}
+
+// A copy of state.json that was made during a run lists the chunks that were being
+// written then. They were finished later, so the repair in the README has to
+// remove that list, or restore leaves out their rows.
+func TestRepairOfStateCopiedDuringRun(t *testing.T) {
+	sink, dir := newArchive(t, 50)
+	state := filepath.Join(dir, "state.json")
+	edit(t, state, func(m map[string]any) {
+		m["status"] = core.StatusRunning
+		m["next_seq"] = 3
+		m["unfinished"] = []int{1, 2}
+	})
+	unfinishedLeftOut := &memTarget{keys: map[int64]bool{}}
+	if _, err := restorer(sink, unfinishedLeftOut).Run(context.Background()); err != nil || len(unfinishedLeftOut.keys) != 10 {
+		t.Fatalf("before the repair: %v, %d rows", err, len(unfinishedLeftOut.keys))
+	}
+
+	// What the README says about repairing it.
+	edit(t, state, func(m map[string]any) {
+		m["next_seq"] = 5
+		delete(m, "unfinished_from")
+		delete(m, "unfinished")
+	})
+	if res, log, err := verify(t, sink, core.All); err != nil || res.Problems != 0 || res.Chunks != 5 {
+		t.Errorf("verify: %+v, %v\n%s", res, err, log)
+	}
+	target := &memTarget{keys: map[int64]bool{}}
+	if _, err := restorer(sink, target).Run(context.Background()); err != nil || len(target.keys) != 50 {
+		t.Errorf("restore: %v, %d of 50 rows", err, len(target.keys))
 	}
 }
 

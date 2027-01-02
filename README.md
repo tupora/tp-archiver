@@ -89,9 +89,9 @@ Each chunk goes through these steps in order:
 
 A failure at any step leaves the rows in the database, in the archive, or in both. So
 **a crash can archive a chunk twice, but does not lose rows**. `restore` handles such
-duplicates. If you read an archive in another way, remove duplicates by key after a failed
-run, and keep the one from the file with the highest number
-([how](docs/reading-archives.md#remove-duplicates-first)).
+duplicates. If you read an archive in another way after a failed run, first leave out the chunks
+that it did not finish. Then remove duplicates by key, and keep the one from the file with the
+highest number ([how](docs/reading-archives.md#leave-out-unfinished-chunks)).
 
 Deletes repeat the `where` condition, so a row that no longer matches is kept. A row
 that is edited between read and delete but still matches is deleted, and the archive
@@ -295,10 +295,18 @@ older version created `state.json`. Then you see the warning, too. A run that di
 as many chunks as the job has `workers`. **If there are more, treat it as the first cause.**
 
 To repair it, suspend the job first, because its next run would overwrite those chunks. Put the
-newest `state.json` back. If there is none, edit the file: set `next_seq` to one more than the
-highest number in the names of the job's files, and remove `unfinished_from`. Then run `verify`.
-It reports numbers without a manifest as problems that may be harmless. Chunks that were already
-overwritten are lost.
+newest `state.json` back. If no copy knows of all chunks, edit the file:
+
+1. Set `next_seq` to one more than the highest number in the names of the job's files.
+2. Remove `unfinished_from`.
+3. Remove `unfinished`. **If you leave it in, `restore` can skip rows without an error**: a copy made
+   during a run lists chunks there that were finished later.
+
+Then run `verify`. It reports numbers without a manifest as problems that may be harmless, and
+`restore` needs `-skip-missing` to go past them. Chunks that were already overwritten are lost.
+
+After this repair, files that a failed run left behind count as well. If a row was edited after
+such a run, `restore` can bring back the older version of it.
 
 ## Restoring rows
 
